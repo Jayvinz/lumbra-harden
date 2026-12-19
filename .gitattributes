@@ -1,0 +1,14 @@
+* text=auto
+
+# Shell launchers must keep LF even on Windows checkouts; batch files need CRLF.
+gradlew text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets must never be line-ending converted.
+*.jar binary
+*.so binary
+*.dll binary
+*.png binary
+*.jpg binary

@@ -1,0 +1,10 @@
+build/
+**/build/
+.gradle/
+.kotlin/
+local.properties
+*.idsig
+target/
+**/target/
+__pycache__/
+*.pyc

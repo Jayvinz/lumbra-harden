@@ -1,0 +1,57 @@
+// ---------------------------------------------------------------------------------------------
+// 待加固 Android 客户工程接入模板（粘贴到 `app/build.gradle.kts` 末尾）。
+// 前置：根 settings.gradle.kts 的 pluginManagement 已能解析 `top.jayvin.lumbra.harden`
+//       （本地：includeBuild("../lumbra-harden")；已发布：repositories { mavenLocal() } + version "1.0.0"）。
+// 这里的写法适用于 AGP 构建出的 `app-release.apk`（签名配置已就绪）或 `app-release-unsigned.apk`。
+// ---------------------------------------------------------------------------------------------
+plugins {
+    // ... 保留原有插件（com.android.application / kotlin-android 等）...
+    id("top.jayvin.lumbra.harden")
+}
+
+harden {
+    android {
+        // 1) APK 来自 assembleRelease（AGP 签名配置存在时是 app-release.apk，否则 app-release-unsigned.apk）。
+        //    具体文件名按你的 AGP/变体调整，或改为 providers 读取变体 API。
+        inputApk.set(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
+        outputApk.set(layout.buildDirectory.file("harden/app-hardened.apk"))
+        dependsOn.add("assembleRelease")
+
+        // 2) 可选：传入 split APK（例如 bundletool 产出的 base-x86_64.apk / base-arm64_v8a.apk 等）。
+        //    需要同时配置签名 keystore；split 产物写在其输入同目录的 <name>.hardened.apk。
+        // splitApks.from(layout.buildDirectory.dir("outputs/splits"))
+
+        // 3) 签名 + 证书 pin（与 AGP 用同一把 release keystore；值从环境变量读，不落盘）。
+        //    keystoreFile / keyAlias / storePassword / keyPassword 都未设时输出未签名的加固 APK。
+        val ksPath = providers.gradleProperty("hardenKsFile")
+            .orElse(providers.environmentVariable("HARDEN_KS_FILE")).orNull
+        if (!ksPath.isNullOrBlank()) {
+            keystoreFile.set(file(ksPath))
+            keyAlias.set(providers.gradleProperty("hardenKsAlias").orElse(providers.environmentVariable("HARDEN_KS_ALIAS")))
+            storePassword.set(providers.gradleProperty("hardenKsPass").orElse(providers.environmentVariable("HARDEN_KS_PASS")))
+            keyPassword.set(providers.gradleProperty("hardenKeyPass").orElse(providers.environmentVariable("HARDEN_KEY_PASS")))
+        }
+
+        // 4) 策略与保护开关（以下均为默认值的显式写法，可按需裁剪）。
+        minApi.set(28)
+        route.set("auto")                    // auto = b2 -> b1 -> disk
+        enforce.set(true)                    // 命中信号写本地事件日志 + 可选上报 + 杀进程
+        encryptStrings.set(true)             // T2
+        vmAuto.set(true)                     // T3：自动挑选极小静态方法
+        vmInclude.set(listOf("com.example.app."))
+        vmMax.set(15)
+        shellTraps.set(true)                 // A2/A3/A5
+        copyrightHolder.set("Example Studio")
+        obfuscateRuntime.set(true)           // B1
+
+        // 5) 上报（不设则仅本地事件日志；密钥建议只放环境变量 HARDEN_REPORT_SECRET）。
+        // reportUrl.set("https://harden-events.example.com/event")
+        // reportSecret.set(providers.environmentVariable("HARDEN_REPORT_SECRET"))
+
+        // 6) 可选：显式 SDK 位置（默认依次读 ANDROID_HOME / ANDROID_SDK_ROOT）。
+        // androidSdk.set(file("D:/Android/Sdk"))
+    }
+}
+
+// 可选：把加固接入 release 打包链（按需选择，不要同时绑定两个生命周期）。
+// tasks.named("hardenAndroidApk") { dependsOn("assembleRelease") }
