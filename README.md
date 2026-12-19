@@ -21,7 +21,7 @@
 | 运行时保护 | 自定义 `BootClassLoader`、启动参数/环境变量/类加载器自检、签名清单（容器 + 每个 runtime 类 + native 库哈希）、4 秒首检 + 每 10 秒周期复检、强制策略（exit 87） | 全屏 `AppComponentFactory` 接管；b2（unlinked fd，`/proc/self/fd/N`）/ b1（`InMemoryDexClassLoader`）/ disk 三级路由，失败自动降级并双重校验 |
 | 反调试 / 环境检测 | 启动参数、`JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` 隐藏 agent、类加载器替换；T4 原生探测 Windows（IsDebuggerPresent / NtQueryInformationProcess / 硬件断点 / 已加载模块 token 扫描）、Linux（TracerPid / `/proc/self/maps` token / `LD_PRELOAD`）、macOS（`P_TRACED` / dyld 镜像 token / `DYLD_INSERT_LIBRARIES`）；JNA 仅作 T4 不可用时的回退 | `Debug.isDebuggerConnected`、`TracerPid`、`/proc/self/maps` 扫描（frida/gadget/liblief/riru/xposed/lsposed/liblsp/libzygisk/zygisk）、签名证书 pin、Xposed/LSPosed class + 堆栈 + native `FindClass` 信号、4 秒延迟复检 |
 | 壳陷阱 / 水印 / 声明 | A2/A3/A5：host jar `harden.jvm` 下 26 个无人引用陷阱类（20 诱饵 + 4 拟真，诱饵优先复用被改名的旧 runtime 类名如 `SelfCheck`/`Container`/`Enforcer`，拟真 loader/bridge 指向 `harden/container.bin` 与 `harden_t4`）+ `ProprietaryNotice` + 噪声；每构建随机命名/switch 规模；每构建水印 `LUMBRA-WM-<16 hex>` 写进全部 26 类与清单；真实版权/禁止逆向声明（默认 holder `Lumbra`，可配） | A2/A3/A5：26 个无人引用陷阱类（20 假 key 诱饵 + 4 拟真 + `ProprietaryNotice` + 噪声），每构建随机命名/switch 规模；每构建水印 `LUMBRA-WM-<16 hex>`；真实版权/禁止逆向声明（默认 holder `Lumbra`，可配） |
-| bootstrap 运行时混淆 | B1：13 个非契约 runtime 类/方法/字段改名为同包每构建随机短名（`harden.jvm.<字母>`）并剥 debug 信息；契约 `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm` 保留 | B1：13 个非契约 runtime 类/方法/字段改名为每构建随机短名并剥 debug 信息；契约名保留 |
+| bootstrap 运行时混淆 | B1：13 个非契约 runtime 类/方法/字段改名为同包每构建随机短名（`harden.jvm.<字母>`）并剥 debug 信息；契约 `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm`/`VmBridge` 保留 | B1：13 个非契约 runtime 类/方法/字段改名为每构建随机短名并剥 debug 信息；契约名保留 |
 | 上报与强制策略 | 本地 JSONL + 可选 HMAC 签名 HTTP POST + `halt(87)` | 本地 JSONL + 可选签名 POST + 杀进程；release（非 debuggable）自动 enforce |
 | 签名 | — | 可选 `zipalign` + `apksigner`（v2/v3），keystore 证书 SHA-256 自动 pin；split APK 补 `libharden.so` 并同钥重签 |
 | 多 jar / 镜像 | `jvm-image`：扫描 `app/` 下全部 jar，命中类汇入 host jar 的单一容器，并追加 launcher 参数 | — |
@@ -141,7 +141,12 @@ harden {
 
 ## 当前状态与下一阶段重点
 
-- 当前版本 **1.0.0**（从 Lumbra 应用仓库拆出后的首个独立版本）+ 桌面加固 v2 未发布变更（见 `CHANGELOG.md`）。
+- 当前版本 **1.0.0**（从 Lumbra 应用仓库拆出后的首个独立版本）+ 未发布变更：桌面加固 v2、桌面 T3 小 VM
+  与其扩展（int 补全 / long/float/double / 静态成员直调桥），见 `CHANGELOG.md`。
+- **2026-12-19 桌面阶段已收尾**：桌面端 v2（B1/A5/声明与每构建水印/清单完整性/跨平台原生探测）、桌面 T3 小 VM
+  及其三档扩展（静态成员走生成的直调桥，无逐次反射）定稿为当前基线并冻结。已知性能边界经确认接受：静态调用
+  边际开销约 3 ns/次（与一条 VM 指令同量级）；虚拟化方法整体仍是解释执行（同构空循环约 23 ns/次 vs 原生
+  <1 ns/次），T3 定位为可选的小工具方法方案（默认关），热路径慎用。本阶段不再继续扩 T3 范围。
 - 保护链条里**唯一的治本项**已立项为下一阶段重点 **C1 设备包装密钥**：master 不再随包，首启由密钥服务用
   设备硬件密钥（Android Keystore 不可导出公钥）包装后下发，解出的 M 只驻内存。当前 master 仍 patch 在 native 库
   的 `.rodata`/`.harden_master` 中，静态提取后仍可离线解密容器，且同一构建所有安装共用一把。方案、代价、开工与验收
