@@ -98,7 +98,7 @@ harden {
 | `obfuscateRuntime` | `Property<Boolean>` | `true` | B1-desktop：非契约 runtime 类改名 + 剥 debug |
 | `shellTraps` | `Property<Boolean>` | `true` | A5-desktop：26 个陷阱类 + `ProprietaryNotice` + 水印 |
 | `copyrightHolder` | `Property<String>` | `Lumbra` | 桌面声明类的版权持有人 |
-| `vmAuto` | `Property<Boolean>` | `false` | T3-desktop 自动挑选白名单内的极小静态方法 |
+| `vmAuto` | `Property<Boolean>` | `false` | T3-desktop 自动挑选白名单内的静态方法（int 补全 / long/float/double / `GETSTATIC`/`PUTSTATIC`/`INVOKESTATIC`，详见 `docs/cli.md`） |
 | `vmMethods` | `ListProperty<String>` | `[]` | T3-desktop 显式方法 `class#method`（与 Android 同格式） |
 | `vmInclude` | `ListProperty<String>` | `[]` | T3-desktop 自动挑选的类名前缀（空 = 全部受保护类） |
 | `vmMax` | `Property<Int>` | `15` | T3-desktop 虚拟化方法上限（0 关闭） |

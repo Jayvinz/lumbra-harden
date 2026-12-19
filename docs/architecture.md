@@ -107,24 +107,43 @@
 
 ### 2.6 T3 小 VM（桌面）
 
-与 Android T3 同一白名单与同一 `LMBV` 程序格式，可选（默认关，`--vm-auto` / `--vm-method` / `--vm-include` /
-`--vm-max` / `--no-vm`；插件为 `jvm { }` / `jvmImage { }` 的 `vmAuto` / `vmMethods` / `vmInclude` / `vmMax`）：
+`LMBV` 程序格式与 Android 相同，但桌面端白名单在 2026-12-19 扩了三档（int 补全、long/float/double、静态成员），
+可选（默认关，`--vm-auto` / `--vm-method` / `--vm-include` / `--vm-max` / `--no-vm`；插件为 `jvm { }` /
+`jvmImage { }` 的 `vmAuto` / `vmMethods` / `vmInclude` / `vmMax`）：
 
-- **翻译（`JvmVmVirtualizer`，ASM tree API）**：只接受 `static`（非 `abstract`/`native`/`synchronized`/`bridge`/`synthetic`）、
-  参数与返回为 int-like（`I/Z/B/S/C`）或 `java/lang/String`、无 try-catch、无自定义属性 的极小方法；指令白名单为
-  常量（int/String/`null`）、局部变量读写、`IINC`、`POP`、int 算术/位运算（`IADD/ISUB/IMUL/IAND/IOR/IXOR/ISHL/ISHR/
-  IUSHR/INEG`）、`IFEQ..IFLE`/`IF_ICMPxx`/`GOTO`、`RETURN/IRETURN/ARETURN`、`NOP`。字段、对象分配、invoke、数组、
-  `long/float/double`、switch、异常表一律拒绝并保留原方法。
-- **栈到寄存器映射**：JVM 局部变量槽直接映射 VM 寄存器（全为单槽、static 无 `this`），操作数栈第 i 槽映射到
-  `maxLocals + i` 的临时寄存器；翻译前在整个方法上做栈深度数据流模拟，深度不一致的合流、栈下溢、不可达指令、
-  越界局部变量、超限（局部变量 48 / 栈 16 / 寄存器 64 / 指令 200 / 常量池 256）一律拒绝（fail-closed）。
-- **程序与 stub**：程序编码为 `LMBV`（与 Android 相同：magic/version/regCount/pool/code×4 int），以容器条目
-  `@vm/<n>` 存储（info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）；原方法体替换为 stub：
-  把参数装箱为 `Object[]`（int-like → `Integer.valueOf`，String 直传）→ `INVOKESTATIC harden/jvm/Vm.invoke(I[Ljava/lang/Object;)Ljava/lang/Object;`
-  → 按返回类型拆箱（`Integer.intValue` / `CHECKCAST String` / `POP`）返回。stub 无分支，无需 StackMapTable。
+- **翻译（`JvmVmVirtualizer`，ASM tree API）**：只接受 `static`（非 `abstract`/`native`/`synchronized`/`bridge`/
+  `synthetic`）、无 try-catch、无自定义属性 的方法；参数/返回支持 int-like（`Z/B/C/S/I`）、`long`、`float`、
+  `double`、任意引用/数组（`L`/`[`）。指令白名单：
+  - 常量与栈操作：int/`long`/`float`/`double`/String/`null` 常量、局部变量读写（`long`/`double` 占两个 JVM 槽，
+    值放第一槽寄存器，第二槽不用）、`POP/POP2/DUP/DUP2`、`IINC`、`NOP`；
+  - ① int 补全：`IADD..IUSHR`、`IDIV/IREM`（除零抛 `ArithmeticException`）、`INEG`、`I2B/I2C/I2S`、
+    `IFEQ..IFLE`/`IF_ICMPxx`/`IFNULL/IFNONNULL`/`IF_ACMPEQ/NE`、`GOTO`、`TABLESWITCH/LOOKUPSWITCH`
+    （翻译期降级为 `IF_EQ_LIT` 比较链 + `GOTO`，单条 switch 最多 200 个 case）；
+  - ② long/float/double：`LADD..LXOR`、`LDIV/LREM`、`LNEG`、`LSHL/LSHR/LUSHR`、`LCMP`、`FADD..FREM`、`FNEG`、
+    `FCMPL/FCMPG`、`DADD..DREM`、`DNEG`、`DCMPL/DCMPG`、全部 15 条数值转换（`I2L`…`D2F`，含 `NaN`/饱和语义）；
+  - ③ 静态成员：`GETSTATIC`/`PUTSTATIC`（全部基本类型与引用字段）、`INVOKESTATIC`（描述符任意）；
+  - 拒绝（保留原方法）：实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、`MONITOR*`、异常表、
+    `DUP_X1/DUP_X2/SWAP/DUP2_X1/DUP2_X2`、`invokedynamic`、`multianewarray`、超限方法。
+- **栈到寄存器映射**：JVM 局部变量槽按 1:1 映射 VM 寄存器（`static` 无 `this`），操作数栈槽 i 映射到
+  `maxLocals + i` 的临时寄存器；翻译前按 JVM 槽宽度（long/double 占 2 槽）在整个方法上做栈深度数据流模拟，
+  深度不一致的合流、栈下溢、不可达指令、越界局部变量、超限（局部变量 48 / 栈 16 / 寄存器 64 / 指令 1024 /
+  常量池 256）一律拒绝（fail-closed）。
+- **程序与 stub**：程序编码为 `LMBV`（magic/version/regCount/pool/code×4 int），以容器条目 `@vm/<n>` 存储
+  （info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）。成员引用作为池条目编码为
+  `\u0001F\u0001owner\u0001name\u0001desc` / `\u0001M\u0001...`。原方法体替换为 stub：按**局部变量槽位**构造
+  `Object[]`（int-like → `Integer`、long → `Long`、float → `Float`、double → `Double`、引用直传；long/double 的
+  第二槽留 `null`，故 VM 的 `System.arraycopy(args, 0, regs, ...)` 与槽位映射天然对齐）→
+  `INVOKESTATIC harden/jvm/Vm.invoke(I[Ljava/lang/Object;)Ljava/lang/Object;` → 按返回类型拆箱/`CHECKCAST`
+  （引用返回按精确类型 cast，含数组描述符）。stub 无分支，无需 StackMapTable。
 - **运行时（`harden.jvm.Vm`）**：`invoke(id, args)` 首次调用时经 `Container.open`（HKDF + AES-256-GCM 在 T4 native 内）
-  解密 `@vm/<id>` 并解析缓存，再解释执行寄存器字节码；`executeProgram` 供测试直接执行明文程序。
-  新增 `OP_CONST_NULL=7`（Android `harden.android.Vm` 同步支持），其余指令 1–50 与 Android 一致。
+  解密 `@vm/<id>` 并解析缓存，再解释执行寄存器字节码；`executeProgram` 供测试直接执行明文程序。指令 1–50 与
+  Android 共用；桌面扩展指令 60–142（`OP_DIV/REM`、`I2B/C/S`、`IF_*_LIT`、`IF_ACMP_*/IFNULL/IFNONNULL`、
+  `OP_CONST_LONG/FLOAT/DOUBLE`、全部转换与 long/float/double 运算、`OP_RETURN_LONG/FLOAT/DOUBLE`、
+  `OP_GETSTATIC/PUTSTATIC/INVOKESTATIC`）。`OP_CONST_STR` 的池字符串在解析时 `intern()`，保持 JVM 字符串常量
+  的引用相等语义（`==`）。静态成员经反射解析并缓存：`Class.forName` 解析（TCCL 优先、回退到定义 `Vm` 的
+  loader）、按 JVMS 顺序在类/父类/接口中查找、触发声明类 `<clinit>`、`setAccessible` 兼容非 public 成员；
+  基本类型参数/字段/返回值按精确类型转换包装器（`Byte/Short/Character/Boolean` 等），
+  `InvocationTargetException` 解包后用 sneaky-throw 透传原异常（含受检异常）。
 - **顺序与契约**：T3 在 T2 之前执行，被虚拟化方法里的字符串常量进入 VM 程序的常量池（随 `@vm` 条目加密），不再
   出现在类常量池里（也不会再进 T2 的 `@strings`）；`harden/jvm/Vm` 与 `harden/jvm/Vm$Program` 是契约类，B1 不改名，
   且自动进入签名清单的 `runtime=` 哈希（runtime 条目 17 → 19）。
@@ -246,7 +265,8 @@ D8 之前用 ASM `ClassRemapper` 重写 runtime jar：13 个非契约类（`AesG
 - `@strings` 明文：`u16 count` + 每条 `u16 字节长 + UTF-8`。
 - `@vm/<n>` 明文：magic `LMBV` + version + `regCount` + 常量池（UTF-8 字符串，int 常量直接编码在指令里）+ 指令流
   （每条 4 个 int：op/a/b/c）；指令集 1–50（含 `OP_CONST_NULL=7`）由 `VmVirtualizer` / `JvmVmVirtualizer`（写入）与
-  `harden.android.Vm` / `harden.jvm.Vm`（解释执行）共同定义。
+  `harden.android.Vm` / `harden.jvm.Vm`（解释执行）共同定义；桌面 T3 扩展 60–142（int 补全、long/float/double、
+  静态字段与 `INVOKESTATIC`）由 `JvmVmVirtualizer` 与 `harden.jvm.Vm` 定义，Android 侧不生成这些指令。
 - 写入方：`harden.core.ContainerFormat`；读取方：`harden.jvm.Container`（桌面，解密经 `T4.decrypt`）与
   `harden.android.Container` + `T4`（Android，流式顺序读，不整包驻留）。
 

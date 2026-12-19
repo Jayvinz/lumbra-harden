@@ -1,5 +1,29 @@
 # 版本记录
 
+## 未发布 — 桌面 T3 扩展：int 补全 + long/float/double + 静态成员（2026-12-19）
+
+把桌面 T3 小 VM 的白名单从「int/String 极小方法」扩到三档，仍为可选（默认关）：
+
+- **① 补全 int 语义**：新增 `OP_DIV`/`OP_REM`（除零抛 `ArithmeticException("/ by zero")`，`MIN_VALUE/-1` 语义与 JVM
+  一致）、`OP_I2B`/`OP_I2C`/`OP_I2S`；`TABLESWITCH`/`LOOKUPSWITCH` 在翻译期降级为 `OP_IF_EQ_LIT` 比较链 + `GOTO`
+  （单 switch 上限 200 case）；新增 `IFNULL/IFNONNULL/IF_ACMPEQ/NE` 引用分支。
+- **② long / float / double**：参数、返回、局部变量与操作数栈按 JVM 槽位映射（long/double 占 2 槽、值放第一槽）；
+  新增常量（`OP_CONST_LONG/FLOAT/DOUBLE`，位模式编码）、15 条数值转换（`I2L`…`D2F`，含 NaN→0 与饱和）、
+  long 算术/位运算/`LCMP`、float/double 算术/`FNEG`/`DNEG`/`FCMPL/FCMPG/DCMPL/DCMPG`（NaN 语义按 JVM）、
+  `OP_RETURN_LONG/FLOAT/DOUBLE`；`POP2`/`DUP`/`DUP2` 按槽处理。
+- **③ 静态字段与 `INVOKESTATIC`**：`OP_GETSTATIC`/`OP_PUTSTATIC`/`OP_INVOKESTATIC`，成员引用编码进程序常量池
+  （`\u0001F|M\u0001owner\u0001name\u0001desc`）；运行时反射解析并缓存，触发声明类 `<clinit>`、按精确类型适配包装器
+  （byte/short/char/boolean/long/float/double）、`setAccessible` 支持非 public 成员、`InvocationTargetException`
+  解包透传原异常（含受检异常）。
+- **字符串常量 intern**：VM 解析常量池时 `intern()`，保持 `LDC` 字符串的引用相等（`==`）语义。
+- **stub 扩展**：参数数组按局部变量槽位布局（long/double 第二槽留空），支持 long/float/double/引用返回拆箱与精确
+  `CHECKCAST`（含数组描述符）；`maxStack` 6。
+- **测试**：新增 `JvmVmExtendedOpsTest` 3 例（int/long/float/double 语义逐值对比 + 静态字段/静态调用与异常 + 加固 jar
+  端到端 36 方法）；`JvmVmVirtualizerTest` 同步 `wide`/`switchy` 改为可虚拟化；`:core:test` 56 → **59 例**，
+  `:gradle-plugin:test` 4 例；示例 `examples/jvm-client` 输出不变（`2 vm methods`）。
+- **边界**：实例成员、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 仍拒绝；
+  静态成员调用走反射（每次调用有反射开销）；`INVOKESTATIC` 目标本身被虚拟化时嵌套 VM 调用；默认关闭不变。
+
 ## 未发布 — 桌面 JVM T3 小 VM（2026-12-19）
 
 补齐桌面端与 Android 最大的能力差：JVM 字节码级小 VM 虚拟化。

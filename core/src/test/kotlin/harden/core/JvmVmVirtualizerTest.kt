@@ -173,23 +173,28 @@ class JvmVmVirtualizerTest {
 
         val node = readNode(transformed)
         val stubbed = stubMethods(node)
-        assertEquals(setOf("mix", "pick", "nullOrName", "sum", "isEven", "noop"), stubbed)
-        assertEquals(6, table.size)
-        assertEquals(6, vm.programIds.size)
+        assertEquals(setOf("mix", "pick", "nullOrName", "sum", "isEven", "noop", "wide", "switchy"), stubbed)
+        assertEquals(8, table.size)
+        assertEquals(8, vm.programIds.size)
 
         // The original arithmetic is gone from the virtualised method body (stub only).
         val mixNode = node.methods.first { it.name == "mix" }
         assertFalse(mixNode.instructions.any { it.opcode == Opcodes.IMUL })
         assertFalse(mixNode.instructions.any { it.opcode == Opcodes.IXOR })
+        assertFalse(node.methods.first { it.name == "wide" }.instructions.any { it.opcode == Opcodes.LADD })
+        assertFalse(
+            node.methods.first { it.name == "switchy" }.instructions.any {
+                it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH
+            }
+        )
 
         // Rejected methods keep their original bytecode untouched.
-        for (name in listOf("complex", "wide", "switchy", "guarded")) {
+        for (name in listOf("complex", "guarded")) {
             val m = node.methods.first { it.name == name }
             assertFalse("$name must not be virtualised", m.instructions.any { it is MethodInsnNode && it.owner == "harden/jvm/Vm" })
         }
         assertTrue(node.methods.first { it.name == "complex" }.instructions.any { it.opcode == Opcodes.NEW })
-        assertTrue(node.methods.first { it.name == "wide" }.instructions.any { it.opcode == Opcodes.LADD })
-        assertTrue(node.methods.first { it.name == "switchy" }.instructions.any { it.opcode == Opcodes.TABLESWITCH || it.opcode == Opcodes.LOOKUPSWITCH })
+        assertTrue(node.methods.first { it.name == "guarded" }.tryCatchBlocks.isNotEmpty())
 
         // String literals of virtualised methods no longer exist in the class constant pool.
         assertFalse("virtualised literal leaked into class bytes", contains(transformed, "big-token"))
@@ -235,6 +240,16 @@ class JvmVmVirtualizerTest {
         for (n in -20..20) {
             val expected = if (isEven.invoke(null, n) as Boolean) 1 else 0
             assertEquals("isEven($n)", expected, run("isEven", n))
+        }
+
+        val wide = cls.getMethod("wide", Long::class.javaPrimitiveType)
+        for (x in listOf(Long.MIN_VALUE, -5L, -1L, 0L, 1L, 41L, Long.MAX_VALUE)) {
+            assertEquals("wide($x)", wide.invoke(null, x), run("wide", x))
+        }
+
+        val switchy = cls.getMethod("switchy", Int::class.javaPrimitiveType)
+        for (n in -2..4) {
+            assertEquals("switchy($n)", switchy.invoke(null, n), run("switchy", n))
         }
 
         assertNull(run("noop"))
@@ -300,7 +315,8 @@ class JvmVmVirtualizerTest {
                             System.out.println("even=" + Calc.isEven(42) + "," + Calc.isEven(7));
                             System.out.println("null=" + Calc.nullOrName(0) + "," + Calc.nullOrName(2));
                             System.out.println("complex=" + Calc.complex(123));
-                            System.out.println("switchy=" + Calc.switchy(1));
+                            System.out.println("switchy=" + Calc.switchy(1) + "," + Calc.switchy(9));
+                            System.out.println("wide=" + Calc.wide(41L));
                         }
                     }
                 """.trimIndent(),
@@ -322,15 +338,15 @@ class JvmVmVirtualizerTest {
                 vmMax = 15,
             ),
         )
-        assertEquals(6, result.virtualizedMethods)
-        assertEquals(6, result.vmPrograms)
+        assertEquals(8, result.virtualizedMethods)
+        assertEquals(8, result.vmPrograms)
 
         val container = ZipFile(output).use { z ->
             z.getInputStream(z.getEntry("harden/container.bin")).use { it.readBytes() }
         }
         val names = ContainerReader.parse(container).second.map { it.name }
         val vmEntries = names.filter { it.startsWith("@vm/") }.toSet()
-        assertEquals((0 until 6).map { "@vm/$it" }.toSet(), vmEntries)
+        assertEquals((0 until 8).map { "@vm/$it" }.toSet(), vmEntries)
         assertTrue("manifest must cover the Vm runtime classes", ZipFile(output).use { z ->
             val manifest = z.getInputStream(z.getEntry("harden/manifest.txt")).use { it.readBytes() }.toString(Charsets.UTF_8)
             manifest.contains("runtime=harden/jvm/Vm.class=") && manifest.contains("runtime=harden/jvm/Vm\$Program.class=")

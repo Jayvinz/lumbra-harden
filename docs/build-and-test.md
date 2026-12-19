@@ -25,7 +25,7 @@ SDK 解析顺序（`core/build.gradle.kts`）：`-PandroidSdk=<dir>` → `ANDROI
 ./gradlew :core:installDist
 ./gradlew :core:distZip
 
-# 全量测试（core 56 例 + gradle 插件 4 例）
+# 全量测试（core 59 例 + gradle 插件 4 例）
 ./gradlew :core:test :gradle-plugin:test
 
 # 只跑某一组
@@ -63,7 +63,7 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
 
 ## 3. 测试清单
 
-### `:core:test`（56 例）
+### `:core:test`（59 例）
 
 - 容器往返 / AAD 绑定 / 篡改拒绝、Ed25519 raw key、`KeyMaterial` 生成（`route()` 按需生成、`enforce()/reportUrl()/`
   `reportSecret()` 两端值、Android 不生成 `eventLog()`、**master 不在 KeyMaterial 中**、`reportSecret` 明文常量不出现）、
@@ -80,11 +80,17 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
 - JVM 端到端（javac 编译 demo → 加固 → 子 JVM 真实运行：缺 `-D` 起不来、缺 attach 开关只报 stderr、`-agentlib:jdwp`
   只报信号、改容器/换容器拒绝加载、改 manifest.sig 只报信号仍可运行、jar 内无明文类与 LDC 字符串、带 JNA 5.14.0
   子 JVM 无误报、host jar 内嵌已 patch 的 `harden_t4` 原生库）；
-- 桌面 T3 `JvmVmVirtualizerTest`（3 例：白名单翻译——`mix`/`pick`/`nullOrName`/`sum`/`isEven`/`noop` 被改写为
-  `Vm.invoke` stub、原算术指令与字符串常量从类中消失、`complex`/`wide`/`switchy`/`guarded` 原样保留，并用
-  `Vm.executeProgram` 与原始类逐值比对（含循环、负数、位运算、null 返回）；显式 `class#method`、`vmInclude` 前缀、
-  `vmMax` 上限与关闭态；加固 jar 端到端——`@vm/0..5` 容器条目、清单覆盖 `Vm`/`Vm$Program`、`vmAuto` 与 `vmMethods`
-  两种方式运行输出与原 jar 一致、默认关闭不产生 `@vm/` 条目）；
+- 桌面 T3 `JvmVmVirtualizerTest`（3 例：白名单翻译——`mix`/`pick`/`nullOrName`/`sum`/`isEven`/`noop`/`wide`/`switchy`
+  被改写为 `Vm.invoke` stub、原算术/switch 指令与字符串常量从类中消失、`complex`（`new StringBuilder`）与
+  `guarded`（try-catch）原样保留，并用 `Vm.executeProgram` 与原始类逐值比对（含循环、负数、位运算、null 返回、
+  long、switch）；显式 `class#method`、`vmInclude` 前缀、`vmMax` 上限与关闭态；加固 jar 端到端——`@vm/0..7` 容器
+  条目、清单覆盖 `Vm`/`Vm$Program`、`vmAuto` 与 `vmMethods` 两种方式运行输出与原 jar 一致、默认关闭不产生 `@vm/` 条目）；
+- 桌面 T3 扩展 `JvmVmExtendedOpsTest`（3 例：① int 补全——`IDIV/IREM` 含 `MIN_VALUE/-1` 与除零 `ArithmeticException`、
+  `I2B/I2C/I2S`、`TABLESWITCH`/`LOOKUPSWITCH` 与循环内 switch、`IF_ACMP`/`IFNULL`；② long/float/double——算术、移位、
+  `LCMP/FCMPL/FCMPG/DCMPL/DCMPG`（含 NaN/±∞/-0.0）、全部数值转换（含 NaN/饱和）、long/double 参数与返回值、
+  多参数槽位布局；③ 静态成员——`GETSTATIC/PUTSTATIC` 全部基本类型 + String、`DUP`/`DUP2` 复合赋值、`<clinit>` 初始化、
+  `INVOKESTATIC` 同类 private / 其他类 package-private / JDK `Math`/`Integer`、包装器适配（byte/short/char/boolean）、
+  受检与非受检异常透传、字符串 intern 引用相等；加固 jar 端到端 36 个方法虚拟化后 plain 与 hardened 输出逐行一致）；
 - 桌面加固 v2 `JvmDesktopHardeningTest`（5 例：B1-desktop 13 类改名 + debug 剥除、契约类保留（含 `Vm`/`Vm$Program`）、
   清单覆盖 19 个 runtime 条目 + 1 个 native 库哈希且逐一匹配、`harden_t4` 无 `Java_harden_jvm_T4_*` 导出但有 `JNI_OnLoad`、
   26 个 `harden.jvm` 陷阱类含声明/水印/container 与 native 拟真；篡改 AesGcm 条目 → report-only 报
@@ -141,6 +147,9 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
 - 桌面 T3（2026-12-19）：`examples/jvm-client` 打开 `vmAuto` 后 `hardenJvm` 日志 `2 vm methods`（`Greeting.message` /
   `checksum`），`run` 与 `runHardened` 输出一致（`checksum=-513607657`）；CLI `--vm-auto` 冒烟 3 个方法 / 容器 6 条
   （3 类 + 3 `@vm`），加固产物运行输出一致；示例 jar 内 `Vm.class`/`Vm$Program.class` 存在且清单含其 `runtime=` 哈希；
+- 桌面 T3 扩展（2026-12-19）：`JvmVmExtendedOpsTest` 覆盖 ① int 补全 / ② long/float/double / ③ 静态字段 +
+  `INVOKESTATIC`（含异常透传与 intern 语义）；加固 jar 端到端把 `Ops`/`State`/`Caller`/`Helper`/`Init` 共 36 个方法
+  虚拟化后，plain 与 hardened 输出逐行一致；`:core:test` 56 → **59 例**、`:gradle-plugin:test` 4 例全过；
 - Linux/macOS 原生探测与 cargo 构建未实机验证。
 
 ## 5. 发布与版本

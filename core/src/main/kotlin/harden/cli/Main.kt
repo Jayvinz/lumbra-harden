@@ -44,11 +44,14 @@ Usage:
     runtime classes, e.g. harden.jvm.SelfCheck), a ProprietaryNotice class (truthful copyright +
     no-reverse-engineering statement, holder from --copyright-holder, default "Lumbra") and a
     per-build watermark LUMBRA-WM-<16 hex> repeated in every trap class.
-    T3 (opt-in): --vm-auto selects eligible tiny static methods (int/String params and return,
-    constants, locals, int arithmetic, simple branches; no fields/objects/invokes/exceptions/
-    switches) within --vm-max (default 15), filtered by --vm-include, or list explicit methods
-    with --vm-method class#method; their bytecode is compiled to LMBV programs stored encrypted
-    as @vm/<n> in the container and run by harden.jvm.Vm (--no-vm disables T3).
+    T3 (opt-in): --vm-auto selects eligible static methods (int-like/long/float/double and any
+    reference/array params and returns; constants, locals, POP/POP2/DUP/DUP2, int arithmetic
+    incl. IDIV/IREM and narrowing conversions, long/float/double arithmetic, conversions and
+    comparisons, simple branches, TABLESWITCH/LOOKUPSWITCH, GETSTATIC/PUTSTATIC and
+    INVOKESTATIC; no instance members, new, array creation/access, try-catch, monitors or
+    invokedynamic) within --vm-max (default 15), filtered by --vm-include, or list explicit
+    methods with --vm-method class#method; their bytecode is compiled to LMBV programs stored
+    encrypted as @vm/<n> in the container and run by harden.jvm.Vm (--no-vm disables T3).
 
   harden jvm-image --image <app-image-dir> --include <glob>[,<glob>...]
              [--source-image <raw-image-dir>] [--exclude <glob>[,<glob>...]] [--no-strings]

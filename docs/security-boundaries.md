@@ -103,12 +103,18 @@
 
 14. **T2/T3 边界与性能**
     T2 只改写方法体里的 `const-string`（Android）/ `LDC`（桌面）字符串（注解、`ConstantValue`、编译期内联、
-    bootstrap/runtime 不动）；T3 只翻译白名单内的极小静态方法（int/String 参数与返回、常量、局部变量、int 算术、
-    简单分支/循环），上限默认 15（可调 0–64），非白名单方法（字段、对象、invoke、异常、switch、long/float/double、
-    数组）原样保留；T3 只替换方法体，不做类改名或控制流混淆，每次调用有装箱与解释执行开销。
-    桌面 T3 与 Android 共用 `LMBV` 格式与指令集（新增 `OP_CONST_NULL=7` 两端同步支持），默认关闭（与 Android 一致，
-    需 `--vm-auto` / `--vm-method` 或 DSL 的 `vmAuto`/`vmMethods` 显式开启）；翻译前做全方法栈深度模拟，任何不一致
-    或越界都拒绝并保留原方法（fail-closed）；虚拟化方法内的字符串进入 `@vm/<n>` 常量池，不再出现在类常量池/`@strings`。
+    bootstrap/runtime 不动）；T3 只翻译白名单内的静态方法，上限默认 15（可调 0–64）。Android T3 仍是极小方法
+    （int/String 常量、算术、分支、返回）；**桌面 T3（2026-12-19 扩展）**额外覆盖 int 补全（`IDIV/IREM`、`I2B/I2C/I2S`、
+    `TABLESWITCH/LOOKUPSWITCH`）、long/float/double（算术/转换/`LCMP/FCMPL/FCMPG/DCMPL/DCMPG`）、`GETSTATIC/PUTSTATIC`、
+    `INVOKESTATIC` 与引用分支，**仍拒绝**实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、
+    monitor、`invokedynamic`（保留原方法）。T3 只替换方法体，不做类改名或控制流混淆；每次调用有装箱与解释执行开销，
+    静态成员调用还走反射（`Method.invoke` / `Field.get|set`），比原生调用慢一个量级，热路径慎用。
+    桌面 T3 与 Android 共用 `LMBV` 格式与 1–50 指令集（`OP_CONST_NULL=7` 两端同步）；桌面扩展 60–142 只由
+    `JvmVmVirtualizer` 生成、`harden.jvm.Vm` 执行。默认关闭（与 Android 一致，需 `--vm-auto` / `--vm-method` 或 DSL
+    的 `vmAuto`/`vmMethods` 显式开启）；翻译前按 JVM 槽宽度做全方法栈深度模拟，任何不一致或越界都拒绝并保留原方法
+    （fail-closed）；虚拟化方法内的字符串进入 `@vm/<n>` 常量池（解析时 `intern()`，保持 `==` 语义），不再出现在类
+    常量池/`@strings`。静态成员在运行时按需反射解析：`Class.forName` 触发声明类 `<clinit>`、非 public 成员
+    `setAccessible(true)`（JDK 强封装模块可能失败）、`InvocationTargetException` 解包透传原异常（含受检异常）。
     真实 26 dex debug APK 的加固耗时约 4–5 分钟（R8 release APK 单 dex 时快得多）。
 
 15. **`.aab` 输入仍直接拒绝**
@@ -127,8 +133,11 @@
     （Play Integrity 等）与**设备包装密钥（C1，见下）**。
 
 19. **桌面加固 v2 的边界（完整性校验可被同进程补丁绕过）**
-    - **T3-desktop 是可选且白名单受限的**：默认关闭；只覆盖白名单内的极小静态方法（见第 14 条），其余业务方法解密后
-      仍是可读 JVM 字节码；T3 只替换方法体，不改名业务类、不做控制流混淆。
+    - **T3-desktop 是可选且白名单受限的**：默认关闭；覆盖白名单内的静态方法（int 补全 / long/float/double /
+      静态字段 / `INVOKESTATIC`，见第 14 条），实例方法、`new`、数组、try-catch 等其余业务方法解密后仍是可读 JVM
+      字节码；T3 只替换方法体，不改名业务类、不做控制流混淆。反射调用在 JDK 强封装模块上的私有成员可能不可访问
+      （原代码本身也不该访问）；静态字段/方法每次调用比原生慢一个量级；`INVOKESTATIC` 目标若本身也被虚拟化则
+      走嵌套 VM 调用（正常工作，开销叠加）。
     - **完整性校验是同进程自证**：`runtime-class-modified` 由 `SelfCheck` 读 jar 条目哈希比对；`T4` 的
       `native=` 哈希校验只解析清单文本、不验签（签名校验在 `SelfCheck`，enforce 构建会在解密前 halt(87)）。
       能改 `SelfCheck`/`T4` 字节码或替换 launcher 参数的分析者仍可绕过；它挡的是「只改一处」的低成本补丁。
@@ -141,9 +150,9 @@
 
 ## 2. 下一阶段重点事项：C1 设备包装密钥
 
-> 状态：**拟实施、尚未写代码**。这是当前保护链条里唯一的治本项；其余候选（B2 最小 stub 壳、扩 T2/T3 覆盖、
+> 状态：**拟实施、尚未写代码**。这是当前保护链条里唯一的治本项；其余候选（B2 最小 stub 壳、Android 侧 T2/T3 扩展、
 > Android 延迟复检扩展）暂不列为本阶段重点（桌面端 B1/A5/声明水印/原生探测对齐与 T3-desktop 小 VM 已在 2026-12-19
-> 落地，见第 14、19 条）。
+> 落地，桌面 T3 已扩 int 补全 / long/float/double / 静态成员，见第 14、19 条）。
 
 ### 2.1 问题
 

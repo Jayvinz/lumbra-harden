@@ -55,7 +55,7 @@ data class JvmHardenConfig(
     val shellTraps: Boolean = true,
     /** Copyright holder written into the desktop ProprietaryNotice class. */
     val copyrightHolder: String = ShellTraps.DEFAULT_HOLDER,
-    /** T3-desktop: auto-select eligible tiny static methods (bounded by [vmMax], filtered by [vmInclude]). */
+    /** T3-desktop: auto-select eligible static methods (bounded by [vmMax], filtered by [vmInclude]). */
     val vmAuto: Boolean = false,
     /** T3-desktop explicit method selectors (`class#method`), same format as Android. */
     val vmMethods: List<String> = emptyList(),

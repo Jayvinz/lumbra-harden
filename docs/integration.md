@@ -256,10 +256,12 @@ harden jvm-image \
 - 受保护业务类**不重命名**（只进容器 + T2）；运行时类默认经 B1-desktop 改名 + 剥 debug、host jar 默认带 A5 陷阱
   （`obfuscateRuntime = false` / `shellTraps = false` 可关）。业务类混淆请在加固前用 ProGuard/R8
   （`harden retrace` 标注来源 jar；ProGuard 的类名映射用其自身 mapping 还原）；
-- T3-desktop 为可选（默认关，`--vm-auto` / `--vm-method` / `vmAuto` / `vmMethods` 开启），只翻译白名单内的极小静态方法
-  （int/String 参数与返回、常量、局部变量、int 算术、简单分支/循环）；含字段、对象、invoke、异常、switch、long/float/
-  double、数组的方法原样保留为可读 JVM 字节码。T3 只替换方法体，不重命名类，也不做控制流混淆；每次调用有装箱 +
-  解释执行开销，适合小工具方法而非热路径；
+- T3-desktop 为可选（默认关，`--vm-auto` / `--vm-method` / `vmAuto` / `vmMethods` 开启），只翻译白名单内的静态方法：
+  int-like/long/float/double 与引用参数和返回、常量、局部变量、int 算术（含 `IDIV/IREM`、`I2B/I2C/I2S`）、
+  long/float/double 算术/转换/比较、分支、`TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；
+  含实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 的方法原样
+  保留为可读 JVM 字节码。T3 只替换方法体，不重命名类，也不做控制流混淆；静态成员调用走反射（类初始化、包装器
+  适配、原异常透传），字符串常量保持 intern 语义；每次调用有装箱 + 解释执行与反射开销，适合小工具方法而非热路径；
 - 完整性校验（runtime 类/native 库哈希）与 `JNI_OnLoad` 导出隐藏属同进程自证，能同时改掉校验代码的分析者仍可绕过；
 - 非 Windows 平台（Linux/macOS）的原生探测/构建未在实机验证；`harden_t4` 需要在目标平台用 cargo 构建。
 

@@ -39,11 +39,15 @@ harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob
   每构建 `KeyMaterial`、`harden/manifest.txt/.sig`（Ed25519 签名；覆盖容器哈希、每个 runtime 类哈希、native 库哈希与
   水印）；`--include` 必填，`--output` 必须不同于 `--input`。
 - `--no-strings`：关闭 T2 字符串加密（默认开）。
-- T3-desktop（可选，默认关，与 Android 同一组开关）：`--vm-auto` 自动挑选白名单内的极小静态方法（int/String
-  参数与返回、常量、局部变量、int 算术、简单分支/循环；拒绝字段/对象/invoke/异常/switch/long/float/double/数组），
-  受 `--vm-include`（类名前缀）与 `--vm-max`（默认 15，0 关闭）限制；`--vm-method <class#method>` 可重复，显式指定
-  方法（类名可用点或斜杠）；`--no-vm` 整体关闭 T3。被选中的方法体编译为 `LMBV` 程序存容器加密条目 `@vm/<n>`，
-  原方法替换为 `harden.jvm.Vm.invoke` stub；T3 在 T2 之前执行，虚拟化方法里的字符串进入 VM 常量池。
+- T3-desktop（可选，默认关，与 Android 同一组开关）：`--vm-auto` 自动挑选白名单内的静态方法，受 `--vm-include`
+  （类名前缀）与 `--vm-max`（默认 15，0 关闭）限制；`--vm-method <class#method>` 可重复，显式指定方法（类名可用点
+  或斜杠）；`--no-vm` 整体关闭 T3。白名单覆盖：int-like/long/float/double 与引用/数组参数和返回；常量、局部变量、
+  `POP/POP2/DUP/DUP2`、int 算术（含 `IDIV/IREM`、`I2B/I2C/I2S`）、long/float/double 算术/转换/比较、分支、
+  `TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；**拒绝**实例字段/方法、`new`、数组创建/访问、
+  `CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 等（保留原方法）。被选中的方法体编译为 `LMBV`
+  程序存容器加密条目 `@vm/<n>`，原方法替换为 `harden.jvm.Vm.invoke` stub；T3 在 T2 之前执行，虚拟化方法里的
+  字符串进入 VM 常量池。静态成员通过反射解析（触发类初始化、适配包装器、透传原异常），字符串常量保持 JVM intern
+  语义（引用相等 `==` 与原来一致）。
 - `--no-runtime-obfuscation`：关闭 B1-desktop（默认开：13 个非契约 runtime 类改短名 + 剥 debug；契约
   `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm` 保留）。
 - `--no-shell-traps`：关闭 A5-desktop 陷阱（默认开：26 个陷阱类 + `ProprietaryNotice` + 水印）；
@@ -109,7 +113,7 @@ harden android --input <app.apk> --output <out.apk> [--split-apk <split.apk> ...
 | `--enforce` | 命中信号写 `harden-events.log`（+ 可选 POST）并杀进程；release（非 debuggable）APK 即使不传也会自动 enforce |
 | `--report-url` / `--report-secret` | 事件上报地址与 HMAC 密钥（密钥未传时读 `HARDEN_REPORT_SECRET`） |
 | `--no-strings` | 关闭 T2（默认开） |
-| `--vm-auto` | 自动挑选极小静态方法做 T3，受 `--vm-include` 与 `--vm-max`（默认 15，范围 0–64）限制；`--no-vm` 整体关闭 T3 |
+| `--vm-auto` | 自动挑选白名单内的静态方法做 T3（int 补全 / long/float/double / 静态成员，见上），受 `--vm-include` 与 `--vm-max`（默认 15，范围 0–64）限制；`--no-vm` 整体关闭 T3 |
 | `--vm-method <class#method>` | 显式指定 T3 方法，可重复；类名可用点或斜杠 |
 | `--vm-include <prefix>[,<prefix>...]` | T3 自动挑选的类名前缀（空前缀 = 除 `harden.*` 外全部） |
 | `--no-shell-traps` | 关闭 A2/A3/A5 壳陷阱、`ProprietaryNotice` 声明与水印 |
