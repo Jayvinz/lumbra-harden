@@ -1,5 +1,42 @@
 # 版本记录
 
+## 未发布 — 桌面 JVM 加固 v2（2026-12-19）
+
+对齐 Android 侧已有能力，补齐桌面 JVM 的静态对抗与反调试：
+
+### 桌面 JVM
+
+- **B1-desktop 运行时混淆（默认开，`--no-runtime-obfuscation` 关）**：`JvmRuntimeRemap` 把 13 个非契约 runtime 类
+  （`SelfCheck`/`Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf` 及其嵌套类）改名
+  为同包每构建随机单字母 `harden.jvm.<a..z>`，同步改方法/字段名并剥除全部 runtime 类的 `SourceFile`/行号/局部变量表；
+  契约 `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault` 保留（JNA 接口方法名、`Runnable.run` 等平台覆盖保留）。
+- **签名清单扩展**：`harden/manifest.txt` 新增 `runtime=<条目>=<sha256>`（每个 runtime 类 + 生成的 KeyMaterial）、
+  `native=<资源>=<sha256>`（patch 后 T4 库）与 `watermark=`；`SelfCheck` 逐条比对 jar 条目哈希，被改报
+  `runtime-class-modified:<条目>`、缺失报 `runtime-class-missing:<条目>`。
+- **A5-desktop 壳陷阱 / 声明 / 水印（默认开，`--no-shell-traps` 关，`--copyright-holder` 可配）**：
+  `ShellTraps.generateEntries(..., desktop=true)` 在 host jar 的 `harden.jvm` 下生成 26 个无人引用类
+  （20 诱饵优先复用被改名的旧 runtime 类名 + 4 拟真：loader 指向 `harden/container.bin`、bridge 指向 `harden_t4`
+  并声明同签名 native 方法、guard/reporter 保留 maps token 与 `.invalid` 上报 URL；`ProprietaryNotice`；噪声），
+  每构建水印 `LUMBRA-WM-<16 hex>` 写进全部 26 类与清单；新结果字段 `shellTrapClasses/Methods/Bytes/Watermark`、
+  `runtimeObfuscatedClasses`。
+- **A1-desktop 动态注册**：`harden_t4` 改为 `JNI_OnLoad` + `RegisterNatives` 绑定 `T4.open`/`T4.probe`，导出表只剩
+  `JNI_OnLoad`（`llvm-objdump -p` 实测）；`T4` 加载前校验 jar 条目哈希（清单 `native=` 不匹配/缺失则拒绝加载），
+  临时目录随机名 + POSIX 0700/0600、加载后立即 unlink（Windows `deleteOnExit`）。
+- **反调试扩展**：
+  - `SelfCheck` 新增 `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` 隐藏 agent/JDWP 检查
+    （`env-agent-option:<变量名>`）与系统类加载器身份检查（`unexpected-system-class-loader:<实际类名>`）；
+    延迟复检从「4 秒一次」改为「4 秒首检后每 10 秒周期复检」。
+  - Rust `T4.probe()` 补齐 Linux（`TracerPid`、`/proc/self/maps` token、`LD_PRELOAD`）与 macOS（`P_TRACED`、
+    dyld 镜像 token、`DYLD_INSERT_LIBRARIES`）；Windows 新增已加载模块名 token 扫描（`native-module-hit:<token>`）；
+    JNA 探测退为 T4 不可用时的回退。
+- **CLI / Gradle 插件**：`harden jvm` / `harden jvm-image` 与 `harden { jvm { } / jvmImage { } }` 新增
+  `--no-shell-traps` / `--copyright-holder` / `--no-runtime-obfuscation` 与对应 DSL 属性；输出与 `harden-build.json`
+  增加 `runtimeObfuscatedClasses` / `shellTrapClasses` / `shellTrapWatermark`。
+- **测试**：新增 `JvmDesktopHardeningTest` 5 例；`:core:test` 48 → **53 例**、`:gradle-plugin:test` 4 例；
+  `ShellTraps` Android 输出保持逐字节不变（domain 串仅桌面端加 `jvm-` 前缀）。
+- **边界（详见 `docs/security-boundaries.md` 第 19 条）**：桌面端仍无 T3 小 VM；完整性校验与导出隐藏属同进程自证，
+  可被同时改掉校验代码的分析者绕过；Linux/macOS 原生探测未实机验证；Windows 模块 token 扫描只验证干净路径。
+
 ## 1.0.0（2026-12-19）— 初始独立版本
 
 工具链从 Lumbra 应用仓库拆出为独立私有仓库（`lumbra-harden`），并补齐客户工程接入能力。

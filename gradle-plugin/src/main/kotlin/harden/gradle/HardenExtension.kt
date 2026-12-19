@@ -56,6 +56,16 @@ open class JvmHardenSpec @Inject constructor(objects: ObjectFactory) {
     /** Event log path baked into KeyMaterial (absolute, or relative to the platform app-data root). */
     val eventLog: Property<String> = objects.property(String::class.java)
 
+    /** B1-desktop: rename non-contract runtime classes per build + strip runtime debug info (default true). */
+    val obfuscateRuntime: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+
+    /** A5-desktop: decoy classes + ProprietaryNotice + per-build watermark in the host jar (default true). */
+    val shellTraps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+
+    /** Copyright holder written into the desktop ProprietaryNotice class. */
+    val copyrightHolder: Property<String> =
+        objects.property(String::class.java).convention(ShellTraps.DEFAULT_HOLDER)
+
     /** Optional `harden-mapping.txt` output (class -> source jar; useful for `hardenRetrace`). */
     val mappingOut: RegularFileProperty = objects.fileProperty()
 
@@ -81,6 +91,10 @@ open class JvmImageHardenSpec @Inject constructor(objects: ObjectFactory) {
     val reportUrl: Property<String> = objects.property(String::class.java)
     val reportSecret: Property<String> = objects.property(String::class.java)
     val eventLog: Property<String> = objects.property(String::class.java)
+    val obfuscateRuntime: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val shellTraps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
+    val copyrightHolder: Property<String> =
+        objects.property(String::class.java).convention(ShellTraps.DEFAULT_HOLDER)
     val mappingOut: RegularFileProperty = objects.fileProperty()
 
     /** Optional release metadata JSON (jar / class / string counts, options; never contains secrets). */

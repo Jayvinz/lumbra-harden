@@ -95,6 +95,9 @@ harden {
 | `reportUrl` | `Property<String>` | 扩展级 `reportUrl` | 上报地址 |
 | `reportSecret` | `Property<String>` | 扩展级 / `HARDEN_REPORT_SECRET` | 上报 HMAC 密钥 |
 | `eventLog` | `Property<String>` | 运行时默认 | 事件日志路径（baked 进 KeyMaterial） |
+| `obfuscateRuntime` | `Property<Boolean>` | `true` | B1-desktop：非契约 runtime 类改名 + 剥 debug |
+| `shellTraps` | `Property<Boolean>` | `true` | A5-desktop：26 个陷阱类 + `ProprietaryNotice` + 水印 |
+| `copyrightHolder` | `Property<String>` | `Lumbra` | 桌面声明类的版权持有人 |
 | `mappingOut` | `RegularFileProperty` | — | 写 `harden-mapping.txt` |
 | `dependsOn` | `ListProperty<String>` | `[]` | 追加任务依赖（用 provider 绑定输入时通常不必设） |
 
@@ -108,6 +111,8 @@ harden {
 | `encryptStrings` / `enforce` | `Property<Boolean>` | `true` / `false` | 同 `jvm` |
 | `reportUrl` / `reportSecret` | `Property<String>` | 扩展级 / env | 同 `jvm` |
 | `eventLog` | `Property<String>` | 运行时默认 | 建议写 `<AppName>/harden-events.log`（相对平台 app-data 根） |
+| `obfuscateRuntime` / `shellTraps` | `Property<Boolean>` | `true` / `true` | 同 `jvm`（B1-desktop / A5-desktop） |
+| `copyrightHolder` | `Property<String>` | `Lumbra` | 同 `jvm` |
 | `mappingOut` | `RegularFileProperty` | — | 映射文件归档（随包产物之外） |
 | `buildInfoOut` | `RegularFileProperty` | — | 发布元数据 JSON 归档（不含密钥） |
 | `dependsOn` | `ListProperty<String>` | `[]` | 例如暂存任务名 |

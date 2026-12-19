@@ -15,13 +15,13 @@
 |---|---|---|
 | 类/字节码容器 | T1：命中类移出 jar，AES-256-GCM 加密进 `harden/container.bin`，Ed25519 签名清单 | 所有 `classes*.dex` 加密进 `assets/harden/payload.bin` |
 | 字符串加密 | T2：`LDC "..."` → `StringVault.get(id)`（默认开） | T2：smali 往返把 `const-string` 改为 `StringVault.get(id)`（默认开） |
-| 小 VM 虚拟化 | — | T3：极小静态方法翻译为 `LMBV` 字节码，`Vm.invoke` 解释执行（`--vm-auto` / `--vm-method`） |
-| 原生解密核 | T4：Rust `harden_t4`，HKDF + AES-GCM + Windows 原生调试探测；每构建 master patch 进 `.rodata` | T4：`libharden.so`（C，自带 SHA-256/HMAC/HKDF/AES-GCM），master patch 进 `.harden_master` |
-| 动态注册 / 隐藏导出 | — | A1：`JNI_OnLoad` + `RegisterNatives`，库内无 `Java_harden_android_*` 符号 |
-| 运行时保护 | 自定义 `BootClassLoader`、启动参数自检、4 秒延迟复检、强制策略（exit 87） | 全屏 `AppComponentFactory` 接管；b2（unlinked fd，`/proc/self/fd/N`）/ b1（`InMemoryDexClassLoader`）/ disk 三级路由，失败自动降级并双重校验 |
-| 反调试 / 环境检测 | 启动参数、JNA/原生调试器探测（Windows：IsDebuggerPresent / NtQueryInformationProcess / 硬件断点；Linux `/proc`；macOS sysctl） | `Debug.isDebuggerConnected`、`TracerPid`、`/proc/self/maps` 扫描（frida/gadget/liblief/riru/xposed/lsposed/liblsp/libzygisk/zygisk）、签名证书 pin、Xposed/LSPosed class + 堆栈 + native `FindClass` 信号、4 秒延迟复检 |
-| 壳陷阱 / 水印 / 声明 | — | A2/A3/A5：26 个无人引用陷阱类（20 假 key 诱饵 + 4 拟真 + `ProprietaryNotice` + 噪声），每构建随机命名/switch 规模；每构建水印 `LUMBRA-WM-<16 hex>`；真实版权/禁止逆向声明（默认 holder `Lumbra`，可配） |
-| bootstrap 运行时混淆 | — | B1：13 个非契约 runtime 类/方法/字段改名为每构建随机短名并剥 debug 信息；契约名保留 |
+| 小 VM 虚拟化 | —（桌面端尚未实现；见边界 #19） | T3：极小静态方法翻译为 `LMBV` 字节码，`Vm.invoke` 解释执行（`--vm-auto` / `--vm-method`） |
+| 原生解密核 | T4：Rust `harden_t4`，HKDF + AES-GCM + 全平台原生调试探测；每构建 master patch 进 `.rodata`；加载前校验 jar 内哈希 | T4：`libharden.so`（C，自带 SHA-256/HMAC/HKDF/AES-GCM），master patch 进 `.harden_master` |
+| 动态注册 / 隐藏导出 | A1：`JNI_OnLoad` + `RegisterNatives`（导出表仅 `JNI_OnLoad`，无 `Java_harden_jvm_T4_*` 符号）；原生库以 0700/0600 私有临时文件加载，POSIX 上加载后立即 unlink | A1：`JNI_OnLoad` + `RegisterNatives`，库内无 `Java_harden_android_*` 符号 |
+| 运行时保护 | 自定义 `BootClassLoader`、启动参数/环境变量/类加载器自检、签名清单（容器 + 每个 runtime 类 + native 库哈希）、4 秒首检 + 每 10 秒周期复检、强制策略（exit 87） | 全屏 `AppComponentFactory` 接管；b2（unlinked fd，`/proc/self/fd/N`）/ b1（`InMemoryDexClassLoader`）/ disk 三级路由，失败自动降级并双重校验 |
+| 反调试 / 环境检测 | 启动参数、`JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` 隐藏 agent、类加载器替换；T4 原生探测 Windows（IsDebuggerPresent / NtQueryInformationProcess / 硬件断点 / 已加载模块 token 扫描）、Linux（TracerPid / `/proc/self/maps` token / `LD_PRELOAD`）、macOS（`P_TRACED` / dyld 镜像 token / `DYLD_INSERT_LIBRARIES`）；JNA 仅作 T4 不可用时的回退 | `Debug.isDebuggerConnected`、`TracerPid`、`/proc/self/maps` 扫描（frida/gadget/liblief/riru/xposed/lsposed/liblsp/libzygisk/zygisk）、签名证书 pin、Xposed/LSPosed class + 堆栈 + native `FindClass` 信号、4 秒延迟复检 |
+| 壳陷阱 / 水印 / 声明 | A2/A3/A5：host jar `harden.jvm` 下 26 个无人引用陷阱类（20 诱饵 + 4 拟真，诱饵优先复用被改名的旧 runtime 类名如 `SelfCheck`/`Container`/`Enforcer`，拟真 loader/bridge 指向 `harden/container.bin` 与 `harden_t4`）+ `ProprietaryNotice` + 噪声；每构建随机命名/switch 规模；每构建水印 `LUMBRA-WM-<16 hex>` 写进全部 26 类与清单；真实版权/禁止逆向声明（默认 holder `Lumbra`，可配） | A2/A3/A5：26 个无人引用陷阱类（20 假 key 诱饵 + 4 拟真 + `ProprietaryNotice` + 噪声），每构建随机命名/switch 规模；每构建水印 `LUMBRA-WM-<16 hex>`；真实版权/禁止逆向声明（默认 holder `Lumbra`，可配） |
+| bootstrap 运行时混淆 | B1：13 个非契约 runtime 类/方法/字段改名为同包每构建随机短名（`harden.jvm.<字母>`）并剥 debug 信息；契约 `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault` 保留 | B1：13 个非契约 runtime 类/方法/字段改名为每构建随机短名并剥 debug 信息；契约名保留 |
 | 上报与强制策略 | 本地 JSONL + 可选 HMAC 签名 HTTP POST + `halt(87)` | 本地 JSONL + 可选签名 POST + 杀进程；release（非 debuggable）自动 enforce |
 | 签名 | — | 可选 `zipalign` + `apksigner`（v2/v3），keystore 证书 SHA-256 自动 pin；split APK 补 `libharden.so` 并同钥重签 |
 | 多 jar / 镜像 | `jvm-image`：扫描 `app/` 下全部 jar，命中类汇入 host jar 的单一容器，并追加 launcher 参数 | — |
@@ -32,7 +32,10 @@
 T2 改写 92,805 条字符串、T3 选中 6 个方法、payload 49,117,865 字节；jadx 1.5.3 反编译 bootstrap dex 从 17 类 / ~84 KB
 变为 43 类 / ~942 KB（exit 0）；API 33 小米真机（Android 13）与 API 28 模拟器 `loader route: b2` 启动正常；LSPosed / Frida
 spawn 均正向触发并写事件日志后杀进程；桌面 release 镜像（ProGuard 后）15/64 jar、934 类、17,688 条字符串进同一容器，
-`packageZip` / `packageMsi` 干净启动。
+`packageZip` / `packageMsi` 干净启动。桌面加固 v2（2026-12-19）：示例客户工程 `hardenJvm` 输出
+「13 runtime classes renamed / 26 trap classes」并 `runHardened` 输出一致；篡改任一 runtime 类触发
+`runtime-class-modified`，enforce 构建 exit 87 且事件日志落盘；`JAVA_TOOL_OPTIONS` 隐藏 JDWP 触发
+`env-agent-option`；`llvm-objdump -p` 确认 `harden_t4.dll` 导出表仅 `JNI_OnLoad`。
 
 ## 仓库结构
 
@@ -65,7 +68,7 @@ lumbra-harden/
 ./gradlew :core:installDist   # 或 :core:distZip 打 zip
 core/build/install/harden/bin/harden --help
 
-# 2) 跑测试（core 48 例 + 插件 4 例；report-server 另有 8 例）
+# 2) 跑测试（core 53 例 + 插件 4 例；report-server 另有 8 例）
 ./gradlew :core:test :gradle-plugin:test
 python -m unittest -v test_report_server        # 在 report-server/ 目录
 
@@ -127,7 +130,7 @@ harden {
 
 ## 当前状态与下一阶段重点
 
-- 当前版本 **1.0.0**（从 Lumbra 应用仓库拆出后的首个独立版本）。
+- 当前版本 **1.0.0**（从 Lumbra 应用仓库拆出后的首个独立版本）+ 桌面加固 v2 未发布变更（见 `CHANGELOG.md`）。
 - 保护链条里**唯一的治本项**已立项为下一阶段重点 **C1 设备包装密钥**：master 不再随包，首启由密钥服务用
   设备硬件密钥（Android Keystore 不可导出公钥）包装后下发，解出的 M 只驻内存。当前 master 仍 patch 在 native 库
   的 `.rodata`/`.harden_master` 中，静态提取后仍可离线解密容器，且同一构建所有安装共用一把。方案、代价、开工与验收

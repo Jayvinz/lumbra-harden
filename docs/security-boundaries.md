@@ -44,6 +44,9 @@
    `jvm-image` 的 `--include`/`includes` 命中类才会进容器；第三方 jar 与未命中的类仍在明文 jar 中。
    容器只做类级保护（资源、`META-INF/services` 文本、`META-INF/versions/` 多版本类保持明文）。
    推荐在加固前对自家代码跑 ProGuard/R8 收缩与改名；`harden retrace` 只做「类 → 来源 jar」堆栈注释，不还原类名。
+   桌面加固 v2 起签名清单还覆盖每个 runtime 类条目与 patch 后 native 库的 SHA-256：改动它们会在自检里报
+   `runtime-class-modified:<条目>` 或让 `T4` 加载失败（`native library integrity check failed`）。这只是抬高
+   篡改成本，不是不可绕过——攻击者若同时改掉 `SelfCheck`/`T4` 里的校验代码仍可绕过（见第 19 条）。
 
 9. **反调试策略分两档**
    默认（debug / 未 `enforce`）只 stderr / `Log.w` 上报，不退出；正式策略（`enforce = true` / `--enforce`，Android
@@ -59,10 +62,13 @@
 
 10. **桌面原生探测的验证范围**
     Windows 已实测（`harden_t4.dll` 原生探测；正常启动无误报 + 真实调试器下报出 `native-debugger-present` 等信号；
-    JNA 仅作为回退保留）；Linux 的 `/proc` 扫描与 macOS 的 `sysctl` 探测**尚未在那两个系统实机验证**（代码路径存在，
-    经 try/catch 包裹）；`harden_t4` 只在构建主机平台由 cargo 编出，Linux/macOS 发版需在对应平台构建
+    JNA 仅作为 T4 不可用时的回退保留）；Linux 的 `/proc` 扫描、`maps` token 扫描、`LD_PRELOAD` 与 macOS 的
+    `sysctl`/dyld 镜像扫描**尚未在那两个系统实机验证**（代码路径存在，经条件编译 + try/catch 包裹）；
+    `harden_t4` 只在构建主机平台由 cargo 编出，Linux/macOS 发版需在对应平台构建
     （资源路径 `harden/jvm/native/<tag>/` 已预留 linux-x64/linux-arm64/macos-x64/macos-arm64）。
-    Windows 硬件断点检查只覆盖 x64。
+    Windows 硬件断点检查只覆盖 x64；Windows 模块名 token 扫描（`native-module-hit:<token>`）只验证了干净路径，
+    未在装有 frida-agent 的 Windows 上做正向触发。`JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` 检查按
+    空白分词匹配 `-agentlib`/`-agentpath`/`-javaagent`/`-Xrunjdwp`/含 `jdwp=` 的 token，属启发式。
 
 11. **Android 正向触发验证范围**
     已实测：`debugger-connected`（`am set-debug-app -w` + JDWP 附加）、`tracer-pid`（模拟器 root `PTRACE_SEIZE`）、
@@ -78,6 +84,9 @@
     只是抬高阅读/token 成本（反编译输出 ~11×：26 个陷阱类，每构建随机命名/包/switch 规模，4 个拟真诱饵），
     **不阻止 jadx 反编译真实 runtime 类**（实测 jadx 1.5.3 仍 5 s 跑完、exit 0）；常量传播可能把真代码常量显示成
     诱饵类字段，属额外混乱而非阻断。诱饵密钥与真实 master 无关；不同 jadx 版本表现会变；`--no-shell-traps` 可关。
+    桌面端同源实现（`harden.jvm` 下的 20 诱饵 + 4 拟真 + `ProprietaryNotice` + 噪声，诱饵优先复用被改名的旧 runtime
+    类名，如 `harden.jvm.SelfCheck` 是诱饵而真 SelfCheck 已改名为单字母类）：同样只是静态阅读干扰，诱饵从未被运行时
+    引用，也不改变 jar 合法性；`--no-shell-traps` 可关。
     声明与水印是**合规信号 + 溯源手段，不是技术阻断**——对无视声明的分析者无效；水印只证明「这个构建从哪里泄露」，
     不防篡改（可被移除）。声明文本为真实版权声明，不含违禁词/假凭据；拟真诱饵 URL 用 `.invalid` 保留域名。
     **不能靠破坏 dex 让 jadx 读不了壳**：实测改 checksum 或改诱饵 descriptor 会被 ART `DexFileVerifier` 拒绝
@@ -87,6 +96,10 @@
     只改名 + 剥 debug 信息，逻辑仍可读（例如 `oe0f2a.java` 里还能看懂 AES-GCM 调用），不是安全边界；契约类
     （manifest factory、`T4`/`AnonFd`/`NativeProbe`/`StringVault`/`Vm`/`KeyMaterial`）必须保留可读名；改名类必须在
     同一个包内（换子包会 package-private `IllegalAccessError`）；`--no-runtime-obfuscation` 可关。
+    桌面端 B1（`JvmRuntimeRemap`）同理：13 个非契约 runtime 类改成 `harden.jvm.<单字母>` 并同步改方法/字段名、
+    剥 debug；契约 `BootClassLoader`（`-Djava.system.class.loader` 指定）、`KeyMaterial`（生成类）、`T4`（JNI 绑定）、
+    `StringVault`（T2 改写后的 `get(I)` 调用目标）保留；JNA 接口方法名与 `Runnable.run` 等平台覆盖方法保留。
+    逻辑仍可读（例如在单字母类里能认出 AES-GCM/清单校验调用），只抬高阅读与打补丁定位成本。
 
 14. **T2/T3 边界与性能**
     T2 只改写 dex 方法体里的 `const-string` 指令（注解、非字符串常量、bootstrap/runtime 不动）；T3 只翻译白名单内
@@ -108,10 +121,23 @@
     Linux/macOS 实机验证；iOS/其他平台；旧版 Xposed/EdXposed 实机（`xposed-class` 仅单测）；独立 API 级设备完整性
     （Play Integrity 等）与**设备包装密钥（C1，见下）**。
 
+19. **桌面加固 v2 的边界（T3 未实现 / 校验可被同进程补丁绕过）**
+    - **桌面端没有 T3 小 VM**：`VmVirtualizer` 只处理 DEX/smali，桌面目前是 T1 容器 + T2 字符串 + B1/A5 + 原生反调试；
+      业务类方法体仍以原始字节码形式在容器里，解开后就是可读的 JVM 字节码（与 Android 的「类级加密」同层）。
+    - **完整性校验是同进程自证**：`runtime-class-modified` 由 `SelfCheck` 读 jar 条目哈希比对；`T4` 的
+      `native=` 哈希校验只解析清单文本、不验签（签名校验在 `SelfCheck`，enforce 构建会在解密前 halt(87)）。
+      能改 `SelfCheck`/`T4` 字节码或替换 launcher 参数的分析者仍可绕过；它挡的是「只改一处」的低成本补丁。
+    - **A1-desktop 只隐藏导出表**：`llvm-objdump -p` 已确认导出表仅 `JNI_OnLoad`，但 DLL 字符串里仍能看到
+      `harden/jvm/T4`、`open`/`probe` 等绑定名；`JNI_OnLoad` 本身也可被替换。
+    - **原生库临时文件**：Windows 上加载中的 DLL 无法立即删除，`deleteOnExit` 之前仍可从临时目录找到（随机目录名 +
+      清单哈希校验）；POSIX 上加载后立即 unlink，但进程内存里仍可 dump。
+    - **`harden/manifest.txt` 本身**：Ed25519 签名只防伪造，不防整份删除（缺失 → `manifest-missing` 信号；
+      enforce 构建 halt，report-only 构建继续）。
+
 ## 2. 下一阶段重点事项：C1 设备包装密钥
 
-> 状态：**拟实施、尚未写代码**。这是当前保护链条里唯一的治本项；其余候选（B2 最小 stub 壳、桌面端对齐声明/水印/
-> 混淆、扩 T2/T3 覆盖、Android 延迟复检扩展）暂不列为本阶段重点。
+> 状态：**拟实施、尚未写代码**。这是当前保护链条里唯一的治本项；其余候选（B2 最小 stub 壳、桌面 T3 小 VM、
+> 扩 T2/T3 覆盖、Android 延迟复检扩展）暂不列为本阶段重点（桌面端 B1/A5/声明水印/原生探测对齐已在 2026-12-19 落地，见第 19 条）。
 
 ### 2.1 问题
 

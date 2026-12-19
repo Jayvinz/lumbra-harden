@@ -10,14 +10,13 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Startup self-check, run lazily before the first protected class is defined and re-checked once
- * after a short delay (catches debuggers/tracers attached after startup).
+ * Startup self-check, run lazily before the first protected class is defined and re-checked
+ * periodically afterwards (catches debuggers/tracers attached after startup).
  *
  * <p>Two policies, selected by the per-build generated KeyMaterial:
  * <ul>
@@ -27,6 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       event to the local event log, optionally POSTs it to the configured report URL, then
  *       halts the JVM with exit code 87 before any protected class is defined.</li>
  * </ul>
+ *
+ * <p>Signals cover: launch arguments and agent-related environment variables, the installed
+ * system class loader identity, the Ed25519-signed manifest (container hash, every runtime class
+ * hash, every embedded native library hash) and the native/Java anti-debug probes.
  */
 public final class SelfCheck {
     private static final String MANIFEST_RESOURCE = "harden/manifest.txt";
@@ -35,6 +38,8 @@ public final class SelfCheck {
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
     };
     private static final long RECHECK_DELAY_MS = 4000L;
+    private static final long RECHECK_INTERVAL_MS = 10000L;
+    private static final String EXPECTED_LOADER = "harden.jvm.BootClassLoader";
     private static final AtomicBoolean RECHECK_SCHEDULED = new AtomicBoolean();
     private static volatile Report last;
 
@@ -65,6 +70,8 @@ public final class SelfCheck {
     public static Report run() {
         List<String> signals = new ArrayList<String>();
         checkRuntimeArguments(signals);
+        checkEnvironment(signals);
+        checkClassLoader(signals);
         checkIntegrity(signals);
         checkNativeEnvironment(signals);
         Report r = new Report(signals);
@@ -80,7 +87,7 @@ public final class SelfCheck {
                 }
             }
         } catch (Throwable ignored) {
-            // Native probes are best-effort; absence of JNA/OS support is not a signal.
+            // Native probes are best-effort; absence of native support is not a signal.
         }
     }
 
@@ -97,7 +104,7 @@ public final class SelfCheck {
         scheduleRecheck();
     }
 
-    /** One delayed re-check on a daemon thread; safe to call more than once. */
+    /** Periodic re-check on a daemon thread (first after 4s, then every 10s); safe to call twice. */
     private static void scheduleRecheck() {
         if (!RECHECK_SCHEDULED.compareAndSet(false, true)) {
             return;
@@ -111,13 +118,20 @@ public final class SelfCheck {
                     } catch (InterruptedException e) {
                         return;
                     }
-                    try {
-                        Report r = SelfCheck.run();
-                        if (!r.ok()) {
-                            System.err.println("[harden] recheck: " + r);
-                            Enforcer.enforceIfEnabled(r.signals());
+                    while (true) {
+                        try {
+                            Report r = SelfCheck.run();
+                            if (!r.ok()) {
+                                System.err.println("[harden] recheck: " + r);
+                                Enforcer.enforceIfEnabled(r.signals());
+                            }
+                        } catch (Throwable ignored) {
                         }
-                    } catch (Throwable ignored) {
+                        try {
+                            Thread.sleep(RECHECK_INTERVAL_MS);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
                     }
                 }
             }, "harden-recheck");
@@ -134,7 +148,7 @@ public final class SelfCheck {
             boolean attachDisabled = false;
             for (String a : args) {
                 if (a.startsWith("-Djava.system.class.loader=")
-                        && a.contains("harden.jvm.BootClassLoader")) {
+                        && a.contains(EXPECTED_LOADER)) {
                     loaderSeen = true;
                 }
                 if (a.equals("-XX:+DisableAttachMechanism")) {
@@ -158,6 +172,47 @@ public final class SelfCheck {
         }
     }
 
+    /**
+     * JAVA_TOOL_OPTIONS / _JAVA_OPTIONS / JDK_JAVA_OPTIONS are prepended by the launcher and are
+     * not always visible in getInputArguments(); an agent or JDWP option hidden there is reported
+     * by variable name only (never the value).
+     */
+    private static void checkEnvironment(List<String> signals) {
+        String[] names = { "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS" };
+        for (String name : names) {
+            String value;
+            try {
+                value = System.getenv(name);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (value == null || value.trim().length() == 0) {
+                continue;
+            }
+            for (String tok : value.trim().split("\\s+")) {
+                if (tok.startsWith("-agentlib") || tok.startsWith("-agentpath")
+                        || tok.startsWith("-javaagent") || tok.startsWith("-Xrunjdwp")
+                        || tok.contains("jdwp=")) {
+                    signals.add("env-agent-option:" + name);
+                    break;
+                }
+            }
+        }
+    }
+
+    /** The app must actually run under our loader; a replaced/missing loader is a signal. */
+    private static void checkClassLoader(List<String> signals) {
+        try {
+            ClassLoader sys = ClassLoader.getSystemClassLoader();
+            String actual = sys == null ? "null" : sys.getClass().getName();
+            if (!EXPECTED_LOADER.equals(actual)) {
+                signals.add("unexpected-system-class-loader:" + actual);
+            }
+        } catch (Throwable t) {
+            signals.add("classloader-check-error:" + t);
+        }
+    }
+
     private static void checkIntegrity(List<String> signals) {
         try {
             byte[] manifest = readResource(MANIFEST_RESOURCE);
@@ -169,9 +224,10 @@ public final class SelfCheck {
             if (!ed25519Verify(KeyMaterial.verifyKey(), manifest, signature)) {
                 signals.add("manifest-signature-invalid");
             }
+            String text = new String(manifest, StandardCharsets.UTF_8);
             String expected = "sha256=" + sha256Hex(readResource(Container.RESOURCE));
             boolean found = false;
-            for (String line : new String(manifest, StandardCharsets.UTF_8).split("\n")) {
+            for (String line : text.split("\n")) {
                 if (line.startsWith("container=") && line.equals("container=" + expected)) {
                     found = true;
                     break;
@@ -179,6 +235,26 @@ public final class SelfCheck {
             }
             if (!found) {
                 signals.add("container-hash-mismatch");
+            }
+            // Runtime classes and the patched native library are listed in the signed manifest:
+            // patching a runtime class (e.g. to silence a check) changes its jar entry hash.
+            for (String line : text.split("\n")) {
+                if (!line.startsWith("runtime=")) {
+                    continue;
+                }
+                String rest = line.substring("runtime=".length());
+                int eq = rest.lastIndexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String name = rest.substring(0, eq);
+                String hash = rest.substring(eq + 1);
+                byte[] data = readResource(name);
+                if (data == null) {
+                    signals.add("runtime-class-missing:" + name);
+                } else if (!sha256Hex(data).equalsIgnoreCase(hash)) {
+                    signals.add("runtime-class-modified:" + name);
+                }
             }
         } catch (Throwable t) {
             signals.add("integrity-check-error:" + t);

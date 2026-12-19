@@ -30,6 +30,9 @@ class HardenPlugin : Plugin<Project> {
             t.reportUrl.convention(ext.jvm.reportUrl.orElse(ext.reportUrl))
             t.reportSecret.convention(ext.jvm.reportSecret.orElse(ext.reportSecret).orElse(envSecret))
             t.eventLog.convention(ext.jvm.eventLog)
+            t.obfuscateRuntime.convention(ext.jvm.obfuscateRuntime)
+            t.shellTraps.convention(ext.jvm.shellTraps)
+            t.copyrightHolder.convention(ext.jvm.copyrightHolder)
             t.mappingOut.convention(ext.jvm.mappingOut)
             t.onlyIf { ext.jvm.inputJar.isPresent }
             t.dependsOn(ext.jvm.dependsOn)
@@ -47,6 +50,9 @@ class HardenPlugin : Plugin<Project> {
             t.reportUrl.convention(ext.jvmImage.reportUrl.orElse(ext.reportUrl))
             t.reportSecret.convention(ext.jvmImage.reportSecret.orElse(ext.reportSecret).orElse(envSecret))
             t.eventLog.convention(ext.jvmImage.eventLog)
+            t.obfuscateRuntime.convention(ext.jvmImage.obfuscateRuntime)
+            t.shellTraps.convention(ext.jvmImage.shellTraps)
+            t.copyrightHolder.convention(ext.jvmImage.copyrightHolder)
             t.mappingOut.convention(ext.jvmImage.mappingOut)
             t.buildInfoOut.convention(ext.jvmImage.buildInfoOut)
             t.onlyIf { ext.jvmImage.image.isPresent }

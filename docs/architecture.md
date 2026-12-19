@@ -29,8 +29,9 @@
 
 - 匹配 `includes` 且不匹配 `excludes` 的类从 jar 中**移除**，AES-256-GCM 加密进 `harden/container.bin`
   （每个类一条，AAD 绑定类内部名）；密钥由每构建随机 32 字节 master 经 HKDF 派生。
-- 运行时类（`harden.jvm.*`）、每构建生成的 `harden.jvm.KeyMaterial`、容器与 Ed25519 签名清单
-  （`harden/manifest.txt` + `harden/manifest.sig`）写进 **host jar**；签名覆盖容器哈希。
+- 运行时类（`harden.jvm.*`，经 B1-desktop 改名并去 debug，见 2.5）、每构建生成的 `harden.jvm.KeyMaterial`、
+  容器、A5 陷阱类与 Ed25519 签名清单（`harden/manifest.txt` + `harden/manifest.sig`）写进 **host jar**；
+  清单覆盖：容器哈希、**每个 runtime 类条目的 SHA-256**、**patch 后 native 库的 SHA-256**、每构建水印（`watermark=`）。
 - 应用必须以 `-Djava.system.class.loader=harden.jvm.BootClassLoader` 启动；`BootClassLoader` 优先从容器
   解密类，未命中的类走 `java.class.path` 的常规加载。**不放这个参数时主类会直接找不到**，不是“关闭保护”。
 - 多 jar（jpackage / Compose Desktop）：`AppImageHardener` 读 `<Name>.cfg` 的 `app.mainclass` 找 host jar，
@@ -49,28 +50,59 @@
 
 - Rust crate `native/t4`（jni + aes-gcm + sha2 + hmac + hkdf）编出宿主平台 `harden_t4` 动态库；每构建随机
   master 的占位符 `LUMBRA-HARDEN-MASTER-KEY-DESKTOP` 编译在 `.rodata`，打包时 `MasterKeyPatch` 唯一替换。
-- 运行时 `harden.jvm.T4` 从资源 `harden/jvm/native/<平台>/harden_t4.*` 释放到临时目录并加载；`Container`
-  的解密由 native 的 HKDF + AES-256-GCM 完成。`harden.jvm.KeyMaterial` **不含 master**，只保留 manifest 验签
-  公钥与策略常量（`enforce()/reportUrl()/reportSecret()/eventLog()`；`reportSecret` 以 XOR 掩码生成）。
-- Windows 下 `T4.probe()` 提供原生调试探测；非 Windows 由 `NativeProbe` 走纯 Java `/proc` 或 JNA 回退。
+- **A1-desktop**：JNI 入口由 `JNI_OnLoad` + `RegisterNatives` 动态绑定，导出表只有 `JNI_OnLoad`（没有
+  `Java_harden_jvm_T4_open` / `_probe` 符号）；`T4` 类名与方法名/signature 是唯一保留的 JNI 契约。
+- 运行时 `harden.jvm.T4` 先按签名清单校验资源字节的 `native=` SHA-256，再从资源
+  `harden/jvm/native/<平台>/harden_t4.*` 释放到私有临时目录（POSIX 下目录 0700 / 文件 0600，`System.load` 后
+  立即 unlink，磁盘不残留可读路径；Windows 走 `deleteOnExit`）并加载；`Container` 的解密由 native 的
+  HKDF + AES-256-GCM 完成。`harden.jvm.KeyMaterial` **不含 master**，只保留 manifest 验签公钥与策略常量
+  （`enforce()/reportUrl()/reportSecret()/eventLog()`；`reportSecret` 以 XOR 掩码生成）。
+- `T4.probe()` 在 Windows / Linux / macOS 三端都提供原生调试探测（见 2.4）；`NativeProbe` 的纯 Java `/proc`
+  扫描与 JNA 探测仅作为 T4 不可用时的回退。
 
 ### 2.4 SelfCheck / Enforcer
 
-`SelfCheck` 在首次加载受保护类时运行一次，4 秒后由 daemon 线程复检一次（抓启动后附加）：
+`SelfCheck` 在首次加载受保护类时运行一次，之后由 daemon 线程先 4 秒、再每 10 秒周期复检（抓启动后附加的调试器/注入）：
 
 - **启动参数**：缺 `DisableAttachMechanism`、缺 loader 参数、出现 `-agentlib/-agentpath/-javaagent/-Xrunjdwp/jdwp`
   → 对应信号（经 `java.lang.management` 读参数；jlink 镜像必须包含 `java.management` 模块，否则记
   `management-api-unavailable`）；
-- **完整性**：`harden/manifest.sig` 的 Ed25519 签名、容器 sha256 与清单比对；
-- **原生探测**：
-  - Windows（`harden_t4.dll`，不需要 JNA）：`IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、
-    `NtQueryInformationProcess(7/0x1f/0x1e)`、x64 `GetThreadContext` 的 DR0–DR3/DR7 → `native-debugger-present`、
-    `native-remote-debugger`、`native-debug-port`、`native-debug-flags`、`native-debug-object`、`native-hw-breakpoints`；
-  - Linux：扫 `/proc/self/status` 与 `/proc/self/task/*/status` 的 `TracerPid` → `tracer-pid:<n>`；
-  - macOS：JNA 调 `sysctl(KERN_PROC_PID)` 的 `P_TRACED` → `macos-traced`。
+- **环境变量**：`JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS` / `JDK_JAVA_OPTIONS` 中出现上述 agent/JDWP 选项
+  → `env-agent-option:<变量名>`（只报变量名，不报值）；
+- **类加载器**：`ClassLoader.getSystemClassLoader()` 必须是 `harden.jvm.BootClassLoader`，否则
+  `unexpected-system-class-loader:<实际类名>`；
+- **完整性**：`harden/manifest.sig` 的 Ed25519 签名、容器 sha256、清单里每个 `runtime=<类条目>=<sha256>`
+  （资源字节比对，被改 → `runtime-class-modified:<条目>` / 缺失 → `runtime-class-missing:<条目>`）；
+- **原生探测**（`T4.probe()`，原生代码，不依赖 JNA）：
+  - Windows：`IsDebuggerPresent`、`CheckRemoteDebuggerPresent`、`NtQueryInformationProcess(7/0x1f/0x1e)`、
+    x64 `GetThreadContext` 的 DR0–DR3/DR7、`K32EnumProcessModules` 模块名 token 扫描
+    → `native-debugger-present`、`native-remote-debugger`、`native-debug-port`、`native-debug-flags`、
+    `native-debug-object`、`native-hw-breakpoints`、`native-module-hit:<token>`；
+  - Linux：`/proc/self/status` 与 `/proc/self/task/*/status` 的 `TracerPid`、`/proc/self/maps` token 扫描、
+    `LD_PRELOAD` → `tracer-pid:<n>`、`maps-hit:<token>`、`env-hit:<token>` / `env-preload-set`；
+  - macOS：`sysctl(KERN_PROC_PID)` 的 `P_TRACED`、`_dyld_image_count/_dyld_get_image_name` 镜像 token 扫描、
+    `DYLD_INSERT_LIBRARIES` → `macos-traced`、`maps-hit:<token>`、`env-hit:<token>` / `env-insert-libraries-set`。
+  - token 只回传固定短名（`frida`/`gadget`/`liblief`/`xposed`/`lsposed`/`riru`/`zygisk`/`substrate`/`cycript`/
+    `libinject`/`libhook`），不上传完整路径。
 - **默认（report-only）**：只写 stderr `[harden] ...`，不退出、不写文件。
 - **正式策略（`--enforce`）**：追加本地 JSONL 事件 →（若配置）同步签名 POST（connect/read 各 1s，失败静默）→
   `Runtime.getRuntime().halt(87)`，发生在首次受保护类 `defineClass` 之前。
+
+### 2.5 桌面 B1 / A5（运行时混淆 + 壳陷阱 + 声明水印）
+
+- **B1-desktop（`JvmRuntimeRemap`，默认开，`--no-runtime-obfuscation` 关）**：13 个非契约 runtime 类
+  （`SelfCheck`/`Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf` 及其嵌套类）
+  按每构建 seed 改名为同包随机单字母 `harden.jvm.<a..z>`，方法/字段同步改名（`<init>/<clinit>/Object` 方法、
+  `Runnable.run`、JNA 接口方法名保留），全部 runtime 类剥 `SourceFile`/行号/局部变量表；契约类
+  `BootClassLoader`、`KeyMaterial`、`T4`、`StringVault` 保留原名与原方法名。同包改名保证 package-private 访问不变。
+- **A5-desktop（`ShellTraps.generateEntries(..., desktop=true)`，默认开，`--no-shell-traps` 关）**：host jar
+  的 `harden.jvm` 下生成 26 个无人引用类：20 个诱饵（命名池优先复用被改名的旧 runtime 类名 `SelfCheck`/
+  `Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf`，加上 `KeyVault`/`LicenseCheck` 等，
+  过滤掉当前真实存在的类名以免冲突）、4 个拟真（loader 指向 `harden/container.bin` 与 `lumbra-harden/v1/c/`；
+  bridge 指向 `harden_t4` 与 `harden/jvm/native/...`、声明与真实 T4 同签名的 `open`/`probe` native 方法；
+  guard/reporter 保留 maps token 与 `.invalid` 上报 URL）、`harden/jvm/ProprietaryNotice`（真实版权/禁止逆向声明，
+  holder 可配，默认 `Lumbra`）、以及噪声类（长条件链 + 两个大 tableswitch）；水印 `LUMBRA-WM-<16 hex>` 由 master
+  派生并写进全部 26 个类与 `harden/manifest.txt`。与 Android 版同源但域串独立（`jvm-shell-traps/*`），布局按构建变化。
 
 ## 3. Android APK
 

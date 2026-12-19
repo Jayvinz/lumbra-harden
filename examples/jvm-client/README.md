@@ -18,9 +18,13 @@
 
 ```bash
 unzip -l examples/jvm-client/build/harden/jvm-client-hardened.jar
-# 应有：harden/container.bin、harden/manifest.txt、harden/jvm/BootClassLoader.class
+# 应有：harden/container.bin、harden/manifest.txt、harden/manifest.sig
+#      harden/jvm/BootClassLoader.class、KeyMaterial.class、T4.class、StringVault.class（契约保留）
+#      harden/jvm/<单字母>.class（B1-desktop 改名的 runtime 类）、ProprietaryNotice.class 与 26 个陷阱类
 #      com/example/demo/internal/keep/PublicApi.class（excludes 保留）
 # 不应有：com/example/demo/Main.class、com/example/demo/internal/Greeting.class
+# 默认开启 B1-desktop（13 个 runtime 类改名）与 A5-desktop（26 陷阱类 + 声明 + 水印）；
+# 需要对照时可设 obfuscateRuntime.set(false) / shellTraps.set(false)
 ```
 
 接入真实工程时把 `includeBuild("../..")` 换成：

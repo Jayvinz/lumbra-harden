@@ -53,6 +53,15 @@ abstract class HardenJvmTask : DefaultTask() {
     @get:Input
     abstract val eventLog: Property<String>
 
+    @get:Input
+    abstract val obfuscateRuntime: Property<Boolean>
+
+    @get:Input
+    abstract val shellTraps: Property<Boolean>
+
+    @get:Input
+    abstract val copyrightHolder: Property<String>
+
     @get:Optional
     @get:OutputFile
     abstract val mappingOut: RegularFileProperty
@@ -71,6 +80,9 @@ abstract class HardenJvmTask : DefaultTask() {
             reportUrl = reportUrl.orNull?.takeIf { it.isNotBlank() },
             reportSecret = reportSecret.orNull?.takeIf { it.isNotBlank() },
             eventLog = eventLog.orNull?.takeIf { it.isNotBlank() },
+            obfuscateRuntime = obfuscateRuntime.get(),
+            shellTraps = shellTraps.get(),
+            copyrightHolder = copyrightHolder.get(),
         )
         val result = JvmHardener.harden(input, output, config)
         if (mappingOut.isPresent) {
@@ -80,7 +92,8 @@ abstract class HardenJvmTask : DefaultTask() {
         }
         logger.lifecycle(
             "harden jvm: ok (${result.protectedClasses} classes, ${result.encryptedStrings} strings, " +
-                "${result.outputBytes} bytes) -> ${output.absolutePath}"
+                "${result.runtimeObfuscatedClasses} runtime classes renamed, " +
+                "${result.shellTrapClasses} trap classes, ${result.outputBytes} bytes) -> ${output.absolutePath}"
         )
     }
 }

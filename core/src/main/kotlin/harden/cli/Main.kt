@@ -22,6 +22,7 @@ Usage:
   harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob>...]
              [--exclude <glob>[,<glob>...]] [--no-strings]
              [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
+             [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
              [--mapping-out <file>]
 
     Removes every matching class from the jar, encrypts it into harden/container.bin, rewrites
@@ -32,10 +33,20 @@ Usage:
     --enforce turns self-check signals into local event log (+ optional HTTP POST to --report-url)
     followed by an immediate halt (exit code 87); without it signals are report-only (stderr).
     --event-log overrides the log path (absolute, or relative to the platform app-data root).
+    B1-desktop runtime obfuscation (default on; --no-runtime-obfuscation disables): every
+    non-contract runtime class/method/field is renamed to short per-build names (contracts kept:
+    BootClassLoader, KeyMaterial, T4, StringVault) and runtime debug info is stripped; the signed
+    manifest also carries runtime class + native library SHA-256 hashes so patching them is
+    reported as runtime-class-modified / native integrity failure. A5-desktop shell traps (default
+    on; --no-shell-traps disables): 20 decoy classes + 4 runtime mimics (named after the old
+    runtime classes, e.g. harden.jvm.SelfCheck), a ProprietaryNotice class (truthful copyright +
+    no-reverse-engineering statement, holder from --copyright-holder, default "Lumbra") and a
+    per-build watermark LUMBRA-WM-<16 hex> repeated in every trap class.
 
   harden jvm-image --image <app-image-dir> --include <glob>[,<glob>...]
              [--source-image <raw-image-dir>] [--exclude <glob>[,<glob>...]] [--no-strings]
              [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
+             [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
              [--mapping-out <file>] [--build-info-out <file>]
 
     In-place hardening of a packaged jpackage/Compose Desktop app image: locates the jar named by
@@ -43,7 +54,7 @@ Usage:
     matching classes from all of them into ONE shared container inside the host jar, and appends
     -Djava.system.class.loader=harden.jvm.BootClassLoader and -XX:+DisableAttachMechanism to the
     cfg [JavaOptions] block. With --source-image the target dir is wiped and rebuilt from the raw
-    createDistributable image first (safe to re-run).
+    createDistributable image first (safe to re-run). Same desktop B1/A5 options as `harden jvm`.
     --mapping-out archives protected class -> source jar attribution; --build-info-out writes a
     release metadata JSON for archiving (both belong outside the shipped package).
 
@@ -106,6 +117,7 @@ private fun parseOptions(args: List<String>): Pair<Map<String, String>, Set<Stri
         require(a.startsWith("--")) { "unexpected argument: $a" }
         val key = a.removePrefix("--")
         if (key in setOf("no-strings", "enforce", "help", "vm-auto", "no-vm", "no-shell-traps", "no-runtime-obfuscation")) {
+            // Flags are shared across subcommands (jvm/jvm-image/android/retrace); unused ones are ignored.
             flags.add(key); i++; continue
         }
         require(i + 1 < args.size) { "missing value for $a" }
@@ -177,6 +189,9 @@ private fun runJvm(opts: Map<String, String>, flags: Set<String>) {
         reportUrl = opts["report-url"],
         reportSecret = reportSecret(opts),
         eventLog = opts["event-log"],
+        obfuscateRuntime = "no-runtime-obfuscation" !in flags,
+        shellTraps = "no-shell-traps" !in flags,
+        copyrightHolder = opts["copyright-holder"] ?: ShellTraps.DEFAULT_HOLDER,
     )
     val r = JvmHardener.harden(input, output, config)
     opts["mapping-out"]?.let { path ->
@@ -186,6 +201,11 @@ private fun runJvm(opts: Map<String, String>, flags: Set<String>) {
     println("  protected classes : ${r.protectedClasses}")
     println("  encrypted strings : ${r.encryptedStrings} (skipped ${r.skippedStrings} over-long literals)")
     println("  container entries : ${r.containerBytes}")
+    println("  runtime obfuscation: ${if (r.runtimeObfuscatedClasses > 0) "${r.runtimeObfuscatedClasses} classes renamed" else "(off)"}")
+    println("  shell traps       : ${r.shellTrapClasses} classes / ${r.shellTrapMethods} methods / ${r.shellTrapBytes} class bytes")
+    if (r.shellTrapWatermark.isNotEmpty()) {
+        println("  shell trap notice : ${r.shellTrapWatermark} (proprietary notice, holder ${config.copyrightHolder})")
+    }
     println("  enforcement       : ${enforcementLabel(config.enforce, config.reportUrl)}")
     println("  output            : ${output.absolutePath} (${r.outputBytes} bytes)")
     println("  launch with       : -Djava.system.class.loader=harden.jvm.BootClassLoader")
@@ -221,6 +241,9 @@ private fun writeBuildInfo(file: File, r: JvmImageHardenResult, config: JvmImage
     sb.append("  \"encryptedStrings\": ${r.harden.encryptedStrings},\n")
     sb.append("  \"skippedStrings\": ${r.harden.skippedStrings},\n")
     sb.append("  \"enforce\": ${config.enforce},\n")
+    sb.append("  \"runtimeObfuscatedClasses\": ${r.harden.runtimeObfuscatedClasses},\n")
+    sb.append("  \"shellTrapClasses\": ${r.harden.shellTrapClasses},\n")
+    sb.append("  \"shellTrapWatermark\": ${jsonString(r.harden.shellTrapWatermark)},\n")
     sb.append("  \"reportUrl\": ${jsonString(config.reportUrl ?: "")},\n")
     sb.append("  \"reportSecretConfigured\": ${!config.reportSecret.isNullOrEmpty()},\n")
     sb.append("  \"eventLog\": ${jsonString(config.eventLog ?: "")},\n")
@@ -258,6 +281,9 @@ private fun runJvmImage(opts: Map<String, String>, flags: Set<String>) {
         reportUrl = opts["report-url"],
         reportSecret = reportSecret(opts),
         eventLog = opts["event-log"],
+        obfuscateRuntime = "no-runtime-obfuscation" !in flags,
+        shellTraps = "no-shell-traps" !in flags,
+        copyrightHolder = opts["copyright-holder"] ?: ShellTraps.DEFAULT_HOLDER,
     )
     val r = AppImageHardener.harden(imageDir, config, sourceImageDir = sourceDir)
     opts["mapping-out"]?.let { path ->
@@ -276,6 +302,11 @@ private fun runJvmImage(opts: Map<String, String>, flags: Set<String>) {
     }
     println("  protected classes : ${r.harden.protectedClasses}")
     println("  encrypted strings : ${r.harden.encryptedStrings} (skipped ${r.harden.skippedStrings} over-long literals)")
+    println("  runtime obfuscation: ${if (r.harden.runtimeObfuscatedClasses > 0) "${r.harden.runtimeObfuscatedClasses} classes renamed" else "(off)"}")
+    println("  shell traps       : ${r.harden.shellTrapClasses} classes / ${r.harden.shellTrapMethods} methods / ${r.harden.shellTrapBytes} class bytes")
+    if (r.harden.shellTrapWatermark.isNotEmpty()) {
+        println("  shell trap notice : ${r.harden.shellTrapWatermark} (proprietary notice, holder ${config.copyrightHolder})")
+    }
     println("  enforcement       : ${enforcementLabel(config.enforce, config.reportUrl)}")
     println("  launcher cfg      : ${r.configFile.name}")
     println("  options added     : ${r.addedOptions.joinToString(" | ").ifEmpty { "(already present)" }}")

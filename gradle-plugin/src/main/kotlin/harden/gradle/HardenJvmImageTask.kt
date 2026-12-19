@@ -55,6 +55,15 @@ abstract class HardenJvmImageTask : DefaultTask() {
     @get:Input
     abstract val eventLog: Property<String>
 
+    @get:Input
+    abstract val obfuscateRuntime: Property<Boolean>
+
+    @get:Input
+    abstract val shellTraps: Property<Boolean>
+
+    @get:Input
+    abstract val copyrightHolder: Property<String>
+
     @get:Optional
     @get:OutputFile
     abstract val mappingOut: RegularFileProperty
@@ -77,6 +86,9 @@ abstract class HardenJvmImageTask : DefaultTask() {
             reportUrl = reportUrl.orNull?.takeIf { it.isNotBlank() },
             reportSecret = reportSecret.orNull?.takeIf { it.isNotBlank() },
             eventLog = eventLog.orNull?.takeIf { it.isNotBlank() },
+            obfuscateRuntime = obfuscateRuntime.get(),
+            shellTraps = shellTraps.get(),
+            copyrightHolder = copyrightHolder.get(),
         )
         val result = AppImageHardener.harden(imageDir, config, sourceImageDir = sourceDir)
         if (mappingOut.isPresent) {

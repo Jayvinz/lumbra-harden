@@ -221,8 +221,11 @@ harden jvm-image \
 
 - T2 只覆盖方法体 `LDC` 字符串；注解值、`ConstantValue`、编译期内联、非字符串常量不在范围；
 - 第三方 jar 与未命中模式的类保持明文；
-- 容器不重命名类名；需要混淆请在加固前用 ProGuard/R8（`harden retrace` 标注来源 jar；ProGuard 的类名映射用其
-  自身 mapping 还原）；
+- 受保护业务类**不重命名**（只进容器 + T2）；运行时类默认经 B1-desktop 改名 + 剥 debug、host jar 默认带 A5 陷阱
+  （`obfuscateRuntime = false` / `shellTraps = false` 可关）。业务类混淆请在加固前用 ProGuard/R8
+  （`harden retrace` 标注来源 jar；ProGuard 的类名映射用其自身 mapping 还原）；
+- 桌面端没有 T3 小 VM（`VmVirtualizer` 只处理 DEX）；业务方法体解密后仍是可读 JVM 字节码；
+- 完整性校验（runtime 类/native 库哈希）与 `JNI_OnLoad` 导出隐藏属同进程自证，能同时改掉校验代码的分析者仍可绕过；
 - 非 Windows 平台（Linux/macOS）的原生探测/构建未在实机验证；`harden_t4` 需要在目标平台用 cargo 构建。
 
 ## 5. 签名、密钥与事件上报
@@ -284,8 +287,10 @@ Android release 签名 keystore 与加固使用的是同一把；如需在 CI �
 - [ ] 缺 `-Djava.system.class.loader` 启动应失败（说明运行时生效）；带齐参数正常启动；
 - [ ] `<Name>.cfg` 的 `[JavaOptions]` 出现 loader 与 `DisableAttachMechanism`（jvm-image）；
 - [ ] 受保护类不在 jar 目录里；`harden/container.bin`、`harden/manifest.txt`、`harden/manifest.sig` 存在，
-  host jar 内有 `harden/jvm/*` 与 native 库资源；
-- [ ] `--enforce` 构建下正常启动不写事件日志；附加调试器/缺 `DisableAttachMechanism` 时写日志并 exit 87；
+  host jar 内有 `harden/jvm/*`（默认含单字母改名 runtime 类、`ProprietaryNotice` 与 26 个陷阱类）与 native 库资源；
+- [ ] `harden/manifest.txt` 含 `runtime=` / `native=` / `watermark=` 行，且 `runtime=` 条目与 jar 内字节 SHA-256 一致；
+- [ ] `--enforce` 构建下正常启动不写事件日志；附加调试器/缺 `DisableAttachMechanism`/改任一 runtime 类条目时写日志并 exit 87；
+- [ ] `JAVA_TOOL_OPTIONS` 等环境变量里塞 `-agentlib:jdwp` 时 stderr 出现 `env-agent-option:<变量名>`；
 - [ ] `mappingOut` / `buildInfoOut` 位于随包产物之外。
 
 ## 8. 排障

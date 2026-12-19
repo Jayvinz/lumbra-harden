@@ -25,7 +25,7 @@ SDK 解析顺序（`core/build.gradle.kts`）：`-PandroidSdk=<dir>` → `ANDROI
 ./gradlew :core:installDist
 ./gradlew :core:distZip
 
-# 全量测试（core 48 例 + gradle 插件 4 例）
+# 全量测试（core 53 例 + gradle 插件 4 例）
 ./gradlew :core:test :gradle-plugin:test
 
 # 只跑某一组
@@ -63,7 +63,7 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
 
 ## 3. 测试清单
 
-### `:core:test`（48 例）
+### `:core:test`（53 例）
 
 - 容器往返 / AAD 绑定 / 篡改拒绝、Ed25519 raw key、`KeyMaterial` 生成（`route()` 按需生成、`enforce()/reportUrl()/`
   `reportSecret()` 两端值、Android 不生成 `eventLog()`、**master 不在 KeyMaterial 中**、`reportSecret` 明文常量不出现）、
@@ -80,9 +80,15 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
 - JVM 端到端（javac 编译 demo → 加固 → 子 JVM 真实运行：缺 `-D` 起不来、缺 attach 开关只报 stderr、`-agentlib:jdwp`
   只报信号、改容器/换容器拒绝加载、改 manifest.sig 只报信号仍可运行、jar 内无明文类与 LDC 字符串、带 JNA 5.14.0
   子 JVM 无误报、host jar 内嵌已 patch 的 `harden_t4` 原生库）；
+- 桌面加固 v2 `JvmDesktopHardeningTest`（5 例：B1-desktop 13 类改名 + debug 剥除、契约类保留、清单覆盖 17 个
+  runtime 条目 + 1 个 native 库哈希且逐一匹配、`harden_t4` 无 `Java_harden_jvm_T4_*` 导出但有 `JNI_OnLoad`、
+  26 个 `harden.jvm` 陷阱类含声明/水印/container 与 native 拟真；篡改 AesGcm 条目 → report-only 报
+  `runtime-class-modified` 继续运行、enforce 构建 exit 87 并落事件日志；`JAVA_TOOL_OPTIONS` 隐藏 JDWP →
+  `env-agent-option`；`--no-runtime-obfuscation`/`--no-shell-traps` 关闭后保留旧 runtime 名且无陷阱；两次构建的
+  runtime 改名布局与水印不同）；
 - 多 jar 统一容器、伪造 jpackage 镜像、正式包强制策略（exit 87 + 本地 JSONL、本地 HTTP 收到带 nonce 与
-  `X-Harden-Timestamp`/`X-Harden-Signature` 且 HMAC 一致的 POST、report-only 不写日志）、桌面 4 秒延迟复检 3 例
-  （Windows 调试器附加的 2 例带 `assumeTrue`，Linux/macOS 跳过）；
+  `X-Harden-Timestamp`/`X-Harden-Signature` 且 HMAC 一致的 POST、report-only 不写日志）、桌面延迟复检 3 例
+  （首检 4 秒后每 10 秒周期复检；Windows 调试器附加的 2 例带 `assumeTrue`，Linux/macOS 跳过）；
 - Android 合成 APK 集成（真实 D8 产 bootstrap dex、T2 字符串改写且 payload 无明文、T3 虚拟化 ≥1 个方法、`@strings`/
   `@vm/` 条目、`libharden.so` 无占位符且嵌入构建 master、无 `Java_harden_android_*` 导出但有 `JNI_OnLoad`、bootstrap
   dex 含契约类名不含被 B1 改名的非契约类名、含 `xposed-class` 串与 A3 拟真特征串、`libharden.so` 含 Xposed 类名与

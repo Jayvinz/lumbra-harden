@@ -114,6 +114,25 @@ object ShellTraps {
     private val REPORTER_NAMES = arrayOf("EventSink", "EventReporter", "TelemetryUploader")
     private val NOISE_NAMES = arrayOf("TelemetryEncoder", "ProfileCodec", "MetricsCodec")
 
+    // Desktop (host jar) trap names: reuse the old runtime class names (freed by the B1-desktop
+    // rename) plus plausible guard names, so `harden.jvm.SelfCheck` etc. look like the real thing
+    // but are unreferenced decoys. Real runtime names still present (contracts or when
+    // obfuscation is off) are passed in avoidNames and filtered out.
+    private val DESKTOP_DECOY_NAMES = arrayOf(
+        "SelfCheck", "Container", "Enforcer", "EventReporter", "NativeProbe", "JnaProbe", "AesGcm", "Hkdf",
+    )
+    private val DESKTOP_EXTRA_DECOY_NAMES = arrayOf(
+        "AntiDebug", "DeviceBind", "IntegrityProbe", "SignatureCheck", "AgentDetect", "KeyStoreBridge",
+    )
+    private val RESERVED_DESKTOP_NAMES = setOf(
+        "ProprietaryNotice", "BootClassLoader", "KeyMaterial", "T4", "StringVault",
+        "PayloadLoader", "DexLoader", "AssetLoader",
+        "NativeBridge", "JniBridge", "NativeCore",
+        "GuardCheck", "IntegrityCheck", "RuntimeGuard",
+        "EventSink", "EventReporter", "TelemetryUploader",
+        "TelemetryEncoder", "ProfileCodec", "MetricsCodec",
+    )
+
     private fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
     private fun hex(bytes: ByteArray): String {
@@ -195,11 +214,41 @@ object ShellTraps {
     }
 
     /** Emits every trap class as a .class entry inside [outJar]; deterministic per [seed]. */
-    fun generate(outJar: File, seed: ByteArray, holder: String = DEFAULT_HOLDER): Stats {
-        val tag = hex(sha256(seed + "shell-traps/v1".toByteArray())).substring(0, 10)
+    fun generate(
+        outJar: File,
+        seed: ByteArray,
+        holder: String = DEFAULT_HOLDER,
+        desktop: Boolean = false,
+        avoidNames: Set<String> = emptySet(),
+    ): Stats {
+        val (stats, entries) = generateEntries(seed, holder, desktop, avoidNames)
+        outJar.parentFile?.mkdirs()
+        ZipOutputStream(FileOutputStream(outJar)).use { zip ->
+            for ((name, bytes) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+        }
+        return stats
+    }
+
+    /**
+     * Builds the trap classes in memory (entry name -> class bytes). [desktop] switches the
+     * layout to the desktop host jar (`harden/jvm/<name>`, container/native mimics); [avoidNames]
+     * lists simple class names already present in `harden/jvm` that decoys must not collide with.
+     */
+    fun generateEntries(
+        seed: ByteArray,
+        holder: String = DEFAULT_HOLDER,
+        desktop: Boolean = false,
+        avoidNames: Set<String> = emptySet(),
+    ): Pair<Stats, List<Pair<String, ByteArray>>> {
+        val domain = if (desktop) "jvm-shell-traps" else "shell-traps"
+        val tag = hex(sha256(seed + "$domain/v1".toByteArray())).substring(0, 10)
         val watermark = WATERMARK_PREFIX +
-            hex(sha256(seed + "shell-traps/watermark/v1".toByteArray())).substring(0, 16)
-        val rngSeed = sha256(seed + "shell-traps/rng".toByteArray()).fold(0L) { acc, b -> acc * 31 + b }
+            hex(sha256(seed + "$domain/watermark/v1".toByteArray())).substring(0, 16)
+        val rngSeed = sha256(seed + "$domain/rng".toByteArray()).fold(0L) { acc, b -> acc * 31 + b }
         val rnd = Random(rngSeed)
         var classes = 0
         var methods = 0
@@ -214,9 +263,17 @@ object ShellTraps {
         }
 
         // 20 fake key/licence decoys with per-build class/method/field names.
-        val keyNames = shuffledCopy(rnd, KEY_DECOY_NAMES)
+        val decoyPool: Array<String> = if (desktop) {
+            (DESKTOP_DECOY_NAMES + KEY_DECOY_NAMES + DESKTOP_EXTRA_DECOY_NAMES)
+                .distinct()
+                .filter { it !in avoidNames && it !in RESERVED_DESKTOP_NAMES }
+                .toTypedArray()
+        } else {
+            KEY_DECOY_NAMES
+        }
+        val keyNames = shuffledCopy(rnd, decoyPool)
         for (i in 0 until KEY_DECOY_CLASSES) {
-            val pkg = PACKAGE_ROOTS[rnd.nextInt(PACKAGE_ROOTS.size)] + tag
+            val pkg = if (desktop) "harden/jvm" else PACKAGE_ROOTS[rnd.nextInt(PACKAGE_ROOTS.size)] + tag
             val simple = keyNames[i]
             val (bytes, mCount) = decoyClass("$pkg/$simple", i, rnd, watermark)
             add("$pkg/$simple", bytes, mCount)
@@ -224,7 +281,7 @@ object ShellTraps {
 
         // 4 mimics of the real bootstrap runtime (loader / JNI bridge / guard / reporter).
         for (kind in 0 until 4) {
-            val pkg = PACKAGE_ROOTS[rnd.nextInt(PACKAGE_ROOTS.size)] + tag
+            val pkg = if (desktop) "harden/jvm" else PACKAGE_ROOTS[rnd.nextInt(PACKAGE_ROOTS.size)] + tag
             val simple = when (kind) {
                 0 -> LOADER_NAMES[rnd.nextInt(LOADER_NAMES.size)]
                 1 -> BRIDGE_NAMES[rnd.nextInt(BRIDGE_NAMES.size)]
@@ -233,8 +290,8 @@ object ShellTraps {
             }
             val internal = "$pkg/$simple"
             val (bytes, mCount) = when (kind) {
-                0 -> loaderMimic(internal, 0, rnd, watermark)
-                1 -> bridgeMimic(internal, 1, rnd, watermark)
+                0 -> loaderMimic(internal, 0, rnd, watermark, desktop)
+                1 -> bridgeMimic(internal, 1, rnd, watermark, desktop)
                 2 -> guardMimic(internal, 2, rnd, watermark)
                 else -> reporterMimic(internal, 3, rnd, watermark)
             }
@@ -242,24 +299,24 @@ object ShellTraps {
         }
 
         // Proprietary notice class (stable path for visibility + tests).
-        val noticeInternal = "harden/android/d$tag/ProprietaryNotice"
+        val noticeInternal = if (desktop) {
+            "harden/jvm/ProprietaryNotice"
+        } else {
+            "harden/android/d$tag/ProprietaryNotice"
+        }
         val (noticeBytes, noticeMethods) = noticeClass(noticeInternal, holder, watermark)
         add(noticeInternal, noticeBytes, noticeMethods)
 
         // Noise class with a plausible name and per-build switch sizes.
-        val noiseInternal = "harden/analytics/t$tag/${NOISE_NAMES[rnd.nextInt(NOISE_NAMES.size)]}"
+        val noiseInternal = if (desktop) {
+            "harden/jvm/" + NOISE_NAMES[rnd.nextInt(NOISE_NAMES.size)]
+        } else {
+            "harden/analytics/t$tag/${NOISE_NAMES[rnd.nextInt(NOISE_NAMES.size)]}"
+        }
         val (noiseBytes, noiseMethods) = noiseClass(noiseInternal, watermark, rnd)
         add(noiseInternal, noiseBytes, noiseMethods)
 
-        outJar.parentFile?.mkdirs()
-        ZipOutputStream(FileOutputStream(outJar)).use { zip ->
-            for ((name, bytes) in entries) {
-                zip.putNextEntry(ZipEntry(name))
-                zip.write(bytes)
-                zip.closeEntry()
-            }
-        }
-        return Stats(classes, methods, rawBytes, tag, watermark)
+        return Stats(classes, methods, rawBytes, tag, watermark) to entries
     }
 
     /**
@@ -412,12 +469,24 @@ object ShellTraps {
     }
 
     /** Mimics the real payload loader: payload path, container magic, fake key and decode loop. */
-    private fun loaderMimic(internal: String, index: Int, rnd: Random, watermark: String): Pair<ByteArray, Int> {
+    private fun loaderMimic(
+        internal: String,
+        index: Int,
+        rnd: Random,
+        watermark: String,
+        desktop: Boolean = false,
+    ): Pair<ByteArray, Int> {
         val cw = newWriter()
         cw.visit(Opcodes.V1_5, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, internal, null, "java/lang/Object", null)
         addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "MAGIC", "LMBHARD1")
-        addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "PAYLOAD", "assets/harden/payload.bin")
-        addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "ENTRY", "lumbra-harden/v1/d/0")
+        addStringField(
+            cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "PAYLOAD",
+            if (desktop) "harden/container.bin" else "assets/harden/payload.bin",
+        )
+        addStringField(
+            cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "ENTRY",
+            if (desktop) "lumbra-harden/v1/c/" else "lumbra-harden/v1/d/0",
+        )
         addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "MASTER", fakeKey(rnd))
         addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "WATERMARK", watermark)
         addStringField(cw, Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "DECOY_MARKER", "$MARKER-r$index")
@@ -497,46 +566,91 @@ object ShellTraps {
     }
 
     /** Mimics the real T4 JNI wrapper: native declarations, loadLibrary, wrapper method. */
-    private fun bridgeMimic(internal: String, index: Int, rnd: Random, watermark: String): Pair<ByteArray, Int> {
+    private fun bridgeMimic(
+        internal: String,
+        index: Int,
+        rnd: Random,
+        watermark: String,
+        desktop: Boolean = false,
+    ): Pair<ByteArray, Int> {
         val cw = newWriter()
         cw.visit(Opcodes.V1_5, Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL, internal, null, "java/lang/Object", null)
-        addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "LIB", "harden")
+        addStringField(
+            cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "LIB",
+            if (desktop) "harden_t4" else "harden",
+        )
+        if (desktop) {
+            addStringField(
+                cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "RESOURCE",
+                "harden/jvm/native/windows-x64/harden_t4.dll",
+            )
+        }
         addStringField(cw, Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "WATERMARK", watermark)
         addStringField(cw, Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL, "DECOY_MARKER", "$MARKER-r$index")
         val used = HashSet<String>()
         var methods = 0
 
-        // static { System.loadLibrary("harden"); }
+        // static { System.loadLibrary("harden"); } (desktop mimic: harden_t4)
         run {
             val mv = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null)
             mv.visitCode()
-            mv.visitLdcInsn("harden")
+            mv.visitLdcInsn(if (desktop) "harden_t4" else "harden")
             mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "loadLibrary", "(Ljava/lang/String;)V", false)
             mv.visitInsn(Opcodes.RETURN)
             mv.visitMaxs(0, 0)
             mv.visitEnd()
         }
-        // native byte[] decrypt(int, byte[], byte[])
-        cw.visitMethod(
-            Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
-            "decrypt", "(I[B[B)[B", null, null,
-        ).visitEnd()
-        cw.visitMethod(
-            Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
-            "openStrings", "([B[B)[B", null, null,
-        ).visitEnd()
-        // static byte[] openDex(int, byte[], byte[]) -> decrypt(...)
-        run {
-            val mv = cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "openDex", "(I[B[B)[B", null, null)
-            mv.visitCode()
-            mv.visitVarInsn(Opcodes.ILOAD, 0)
-            mv.visitVarInsn(Opcodes.ALOAD, 1)
-            mv.visitVarInsn(Opcodes.ALOAD, 2)
-            mv.visitMethodInsn(Opcodes.INVOKESTATIC, internal, "decrypt", "(I[B[B)[B", false)
-            mv.visitInsn(Opcodes.ARETURN)
-            mv.visitMaxs(0, 0)
-            mv.visitEnd()
-            methods++
+        if (desktop) {
+            // Same native method names/signatures as the real harden.jvm.T4.
+            cw.visitMethod(
+                Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
+                "open", "(Ljava/lang/String;Ljava/lang/String;[B[B)[B", null, null,
+            ).visitEnd()
+            cw.visitMethod(
+                Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
+                "probe", "()[Ljava/lang/String;", null, null,
+            ).visitEnd()
+            run {
+                val mv = cw.visitMethod(
+                    Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "openContainer",
+                    "(Ljava/lang/String;Ljava/lang/String;[B[B)[B", null, null,
+                )
+                mv.visitCode()
+                mv.visitVarInsn(Opcodes.ALOAD, 0)
+                mv.visitVarInsn(Opcodes.ALOAD, 1)
+                mv.visitVarInsn(Opcodes.ALOAD, 2)
+                mv.visitVarInsn(Opcodes.ALOAD, 3)
+                mv.visitMethodInsn(
+                    Opcodes.INVOKESTATIC, internal, "open", "(Ljava/lang/String;Ljava/lang/String;[B[B)[B", false,
+                )
+                mv.visitInsn(Opcodes.ARETURN)
+                mv.visitMaxs(0, 0)
+                mv.visitEnd()
+                methods++
+            }
+        } else {
+            // native byte[] decrypt(int, byte[], byte[])
+            cw.visitMethod(
+                Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
+                "decrypt", "(I[B[B)[B", null, null,
+            ).visitEnd()
+            cw.visitMethod(
+                Opcodes.ACC_PRIVATE or Opcodes.ACC_STATIC or Opcodes.ACC_NATIVE,
+                "openStrings", "([B[B)[B", null, null,
+            ).visitEnd()
+            // static byte[] openDex(int, byte[], byte[]) -> decrypt(...)
+            run {
+                val mv = cw.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "openDex", "(I[B[B)[B", null, null)
+                mv.visitCode()
+                mv.visitVarInsn(Opcodes.ILOAD, 0)
+                mv.visitVarInsn(Opcodes.ALOAD, 1)
+                mv.visitVarInsn(Opcodes.ALOAD, 2)
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, internal, "decrypt", "(I[B[B)[B", false)
+                mv.visitInsn(Opcodes.ARETURN)
+                mv.visitMaxs(0, 0)
+                mv.visitEnd()
+                methods++
+            }
         }
         methods += addBulkSwitch(
             cw, pickUnique(rnd, BULK_METHODS, used), BULK_MIN + rnd.nextInt(BULK_VAR), 53 + rnd.nextInt(200),

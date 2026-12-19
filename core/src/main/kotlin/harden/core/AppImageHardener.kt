@@ -35,6 +35,11 @@ data class JvmImageHardenConfig(
     val reportUrl: String? = null,
     val reportSecret: String? = null,
     val eventLog: String? = null,
+    /** B1-desktop: rename non-contract runtime classes per build + strip runtime debug info. */
+    val obfuscateRuntime: Boolean = true,
+    /** A5-desktop: decoy classes + ProprietaryNotice + per-build watermark in the host jar. */
+    val shellTraps: Boolean = true,
+    val copyrightHolder: String = ShellTraps.DEFAULT_HOLDER,
 )
 
 data class JvmImageHardenResult(
@@ -98,6 +103,9 @@ object AppImageHardener {
                     reportUrl = config.reportUrl,
                     reportSecret = config.reportSecret,
                     eventLog = config.eventLog,
+                    obfuscateRuntime = config.obfuscateRuntime,
+                    shellTraps = config.shellTraps,
+                    copyrightHolder = config.copyrightHolder,
                 ),
             )
         } catch (t: Throwable) {

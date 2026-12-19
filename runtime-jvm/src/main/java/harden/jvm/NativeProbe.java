@@ -11,10 +11,11 @@ import java.util.Locale;
  * Native-layer anti-debug signals for the desktop runtime. Report-only, like everything else in
  * SelfCheck: callers only log the strings.
  *
- * <p>Pure Java covers Linux ({@code TracerPid} in every {@code /proc/self/task/<tid>/status}).
- * Windows and macOS probes live in {@link JnaProbe}, which is only touched when JNA is actually
- * on the runtime classpath (the desktop app image ships JNA; standalone test jars usually do
- * not). Missing JNA therefore degrades to "no native signals", never to a crash.
+ * <p>Signals come from the T4 native probe (Windows / Linux / macOS in native code), which does
+ * not depend on JNA and is not silenced by patching a Java helper. Pure-Java Linux {@code
+ * TracerPid} scanning is kept as a fallback; {@link JnaProbe} is only touched when T4 is
+ * unavailable and JNA happens to be on the runtime classpath. Missing native support therefore
+ * degrades to "no native signals", never to a crash.
  */
 public final class NativeProbe {
     private NativeProbe() {
@@ -33,15 +34,13 @@ public final class NativeProbe {
         }
         boolean nativeCovered = false;
         try {
-            // T4 native probe (Windows x64): no JNA required, not hidden by hooking JNA bindings.
+            // T4 native probe (Windows / Linux / macOS): no JNA required, not hidden by hooking JNA.
             String[] nativeSignals = T4.probe();
             if (nativeSignals != null) {
                 for (String s : nativeSignals) {
                     add(out, s);
                 }
-                if (isWindows()) {
-                    nativeCovered = true;
-                }
+                nativeCovered = true;
             }
         } catch (Throwable ignored) {
         }
@@ -55,18 +54,14 @@ public final class NativeProbe {
         return out;
     }
 
-    private static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    private static boolean isLinux() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
     }
 
     static void add(List<String> out, String signal) {
         if (signal != null && !out.contains(signal)) {
             out.add(signal);
         }
-    }
-
-    private static boolean isLinux() {
-        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
     }
 
     private static int linuxTracerPid() throws Exception {

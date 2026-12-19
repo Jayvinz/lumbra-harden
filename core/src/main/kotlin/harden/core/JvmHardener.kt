@@ -8,7 +8,9 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Desktop (JVM) hardening: T1 class-encryption container + T2 string encryption.
+ * Desktop (JVM) hardening: T1 class-encryption container + T2 string encryption + A1/A3/A5/B1
+ * desktop equivalents (JNI dynamic registration is native side; traps/notice/watermark; runtime
+ * class renaming + debug stripping; runtime/native integrity hashes in the signed manifest).
  *
  * Input: one or more runnable jars (the app jar built by Compose Desktop plus the app's own
  * module jars, or any jars for tests). The FIRST entry is the host jar.
@@ -19,8 +21,15 @@ import java.util.zip.ZipOutputStream
  *  - when [JvmHardenConfig.encryptStrings] is on, its LDC string literals were rewritten to
  *    `StringVault.get(id)` and the table lives encrypted in the same container (T2);
  *  - the runtime classes (harden-jvm) + a per-build generated `harden.jvm.KeyMaterial` are in the
- *    HOST jar only, together with `harden/manifest.txt` + `.sig` (Ed25519 signature over the
- *    container hash for SelfCheck). Non-host jars that had no protected classes are not rewritten.
+ *    HOST jar only; non-contract runtime classes are renamed per build (B1-desktop) and all
+ *    runtime classes lose debug info;
+ *  - `harden/manifest.txt` (Ed25519-signed) covers the container hash, every runtime class hash
+ *    and the patched T4 native library hash, so patching a runtime class or the native library
+ *    is reported as a self-check signal;
+ *  - when [JvmHardenConfig.shellTraps] is on, decoy classes, a `ProprietaryNotice` class and a
+ *    per-build watermark are added to the host jar (A2/A3/A5-desktop).
+ *
+ * Non-host jars that had no protected classes are not rewritten.
  *
  * The app must be launched with `-Djava.system.class.loader=harden.jvm.BootClassLoader`.
  */
@@ -40,6 +49,12 @@ data class JvmHardenConfig(
      * runtime default (~/.harden/harden-events.log).
      */
     val eventLog: String? = null,
+    /** B1-desktop: rename non-contract runtime classes per build and strip runtime debug info. */
+    val obfuscateRuntime: Boolean = true,
+    /** A5-desktop: add decoy classes + ProprietaryNotice + per-build watermark to the host jar. */
+    val shellTraps: Boolean = true,
+    /** Copyright holder written into the desktop ProprietaryNotice class. */
+    val copyrightHolder: String = ShellTraps.DEFAULT_HOLDER,
 )
 
 /** One input jar and where the hardened copy should be written. Must differ from [jar]. */
@@ -64,6 +79,11 @@ data class JvmHardenResult(
     val jars: List<JvmJarOutcome>,
     /** Protected class (dot name) -> source jar file name; archived as the harden mapping file. */
     val protectedOrigins: Map<String, String> = emptyMap(),
+    val shellTrapClasses: Int = 0,
+    val shellTrapMethods: Int = 0,
+    val shellTrapBytes: Int = 0,
+    val shellTrapWatermark: String = "",
+    val runtimeObfuscatedClasses: Int = 0,
 )
 
 object JvmHardener {
@@ -90,11 +110,59 @@ object JvmHardener {
         val writer = ContainerWriter(master)
         val strings = StringTable()
         val stats = StringEncryptingVisitor.Stats()
-        val runtimeClasses = RuntimeJvm.classEntries()
         val seenProtected = HashMap<String, String>()
         val origins = LinkedHashMap<String, String>()
         val outcomes = arrayOfNulls<JvmJarOutcome>(inputs.size)
         var totalProtected = 0
+
+        // Runtime classes (B1-desktop remap when enabled) + patched native libraries + per-build
+        // KeyMaterial. These bytes are written to the host jar and hashed into the signed manifest.
+        val runtimeRaw = RuntimeJvm.classEntries()
+        val runtimeClasses = LinkedHashMap<String, ByteArray>()
+        val nativeLibs = LinkedHashMap<String, ByteArray>()
+        for ((name, bytes) in runtimeRaw) {
+            if (name.startsWith("harden/jvm/native/")) {
+                nativeLibs[name] = MasterKeyPatch.patch(bytes, master, MasterKeyPatch.DESKTOP_PLACEHOLDER)
+            } else {
+                runtimeClasses[name] = bytes
+            }
+        }
+        val remap = if (config.obfuscateRuntime) {
+            JvmRuntimeRemap.remap(runtimeClasses, master)
+        } else {
+            JvmRuntimeRemap.Result(runtimeClasses, 0, emptyMap())
+        }
+        val finalRuntime: LinkedHashMap<String, ByteArray> = LinkedHashMap(remap.entries)
+        finalRuntime["harden/jvm/KeyMaterial.class"] = KeyMaterialGenerator.generate(
+            packageName = "harden.jvm",
+            master = master,
+            verifyKey = verifyKeyRaw,
+            classVersion = DEFAULT_CLASS_VERSION,
+            enforce = config.enforce,
+            reportUrl = config.reportUrl,
+            reportSecret = config.reportSecret,
+            eventLog = config.eventLog,
+        )
+        val runtimeNames = finalRuntime.keys
+            .filter { it.startsWith("harden/jvm/") && it.endsWith(".class") }
+            .map { it.removePrefix("harden/jvm/").removeSuffix(".class") }
+            .toSet()
+
+        // A5-desktop traps (decoy classes + ProprietaryNotice + per-build watermark).
+        var trapStats: ShellTraps.Stats? = null
+        val trapEntries: List<Pair<String, ByteArray>> = if (config.shellTraps) {
+            val tmp = File.createTempFile("harden-jvm-traps", ".jar")
+            try {
+                trapStats = ShellTraps.generate(
+                    tmp, master, config.copyrightHolder, desktop = true, avoidNames = runtimeNames,
+                )
+                readEntries(tmp)
+            } finally {
+                tmp.delete()
+            }
+        } else {
+            emptyList()
+        }
 
         // Process every non-host jar BEFORE the host: the host writes the shared container at the
         // end of its pass, so all classes/strings from all jars must already be in the writer.
@@ -160,30 +228,19 @@ object JvmHardener {
                     }
 
                     if (host) {
-                        // Runtime classes go in plaintext: the JVM must load BootClassLoader before
-                        // anything is decrypted, and StringVault/KeyMaterial/SelfCheck are resolved by
-                        // the boot loader through the normal URLClassLoader path.
-                        zip.putNextEntry(ZipEntry("harden/jvm/KeyMaterial.class"))
-                        zip.write(
-                            KeyMaterialGenerator.generate(
-                                packageName = "harden.jvm",
-                                master = master,
-                                verifyKey = verifyKeyRaw,
-                                classVersion = DEFAULT_CLASS_VERSION,
-                                enforce = config.enforce,
-                                reportUrl = config.reportUrl,
-                                reportSecret = config.reportSecret,
-                                eventLog = config.eventLog,
-                            )
-                        )
-                        zip.closeEntry()
-
-                        for ((entryName, rawBytes) in runtimeClasses) {
-                            val bytes = if (entryName.startsWith("harden/jvm/native/")) {
-                                MasterKeyPatch.patch(rawBytes, master, MasterKeyPatch.DESKTOP_PLACEHOLDER)
-                            } else {
-                                rawBytes
-                            }
+                        // Runtime classes (already remapped when B1-desktop is on), patched native
+                        // library, per-build KeyMaterial and the trap classes go into the host jar.
+                        for ((entryName, bytes) in finalRuntime.entries) {
+                            zip.putNextEntry(ZipEntry(entryName))
+                            zip.write(bytes)
+                            zip.closeEntry()
+                        }
+                        for ((entryName, bytes) in nativeLibs.entries) {
+                            zip.putNextEntry(ZipEntry(entryName))
+                            zip.write(bytes)
+                            zip.closeEntry()
+                        }
+                        for ((entryName, bytes) in trapEntries) {
                             zip.putNextEntry(ZipEntry(entryName))
                             zip.write(bytes)
                             zip.closeEntry()
@@ -194,7 +251,12 @@ object JvmHardener {
                         }
                         val container = writer.toByteArray()
                         val containerSha = Crypto.hex(Crypto.sha256(container))
-                        val manifestText = buildManifest(containerSha)
+                        val manifestText = buildManifest(
+                            containerSha256 = containerSha,
+                            runtimeHashes = finalRuntime.mapValues { Crypto.hex(Crypto.sha256(it.value)) },
+                            nativeHashes = nativeLibs.mapValues { Crypto.hex(Crypto.sha256(it.value)) },
+                            watermark = trapStats?.watermark ?: "",
+                        )
                         val signature = Crypto.ed25519Sign(keyPair.private, manifestText)
 
                         zip.putNextEntry(ZipEntry("harden/container.bin"))
@@ -235,6 +297,11 @@ object JvmHardener {
             hostJar = inputs.first().jar,
             jars = finalOutcomes,
             protectedOrigins = origins,
+            shellTrapClasses = trapStats?.classes ?: 0,
+            shellTrapMethods = trapStats?.methods ?: 0,
+            shellTrapBytes = trapStats?.bytes ?: 0,
+            shellTrapWatermark = trapStats?.watermark ?: "",
+            runtimeObfuscatedClasses = remap.renamedClasses,
         )
     }
 
@@ -244,9 +311,33 @@ object JvmHardener {
         z.getEntry("META-INF/MANIFEST.MF")?.let { e -> z.getInputStream(e).use { it.readBytes() } }
     }
 
-    private fun buildManifest(containerSha256: String): ByteArray = buildString {
+    private fun readEntries(jar: File): List<Pair<String, ByteArray>> = JarFile(jar).use { z ->
+        val out = ArrayList<Pair<String, ByteArray>>()
+        val en = z.entries()
+        while (en.hasMoreElements()) {
+            val e = en.nextElement()
+            if (!e.isDirectory) out.add(e.name to z.getInputStream(e).use { it.readBytes() })
+        }
+        out
+    }
+
+    private fun buildManifest(
+        containerSha256: String,
+        runtimeHashes: Map<String, String>,
+        nativeHashes: Map<String, String>,
+        watermark: String,
+    ): ByteArray = buildString {
         append("format=1\n")
         append("container=sha256=").append(containerSha256).append('\n')
+        for ((name, sha) in runtimeHashes) {
+            append("runtime=").append(name).append('=').append(sha).append('\n')
+        }
+        for ((name, sha) in nativeHashes) {
+            append("native=").append(name).append('=').append(sha).append('\n')
+        }
+        if (watermark.isNotEmpty()) {
+            append("watermark=").append(watermark).append('\n')
+        }
         append("build=").append(Crypto.hex(Crypto.randomBytes(8))).append('\n')
     }.toByteArray(Charsets.UTF_8)
 
