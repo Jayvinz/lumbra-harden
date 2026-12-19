@@ -14,6 +14,37 @@ CI、验证方法以及常见坑。工具本身怎么实现见 [`architecture.md
 
 两种方式产物完全一致（共用 `:core`）。插件只是把 CLI 的参数映射成任务属性，并处理任务依赖与增量。
 
+### 1.1 作为 git submodule 接入（主工程自用）
+
+Lumbra 主仓库（`Jayvinz/omniplay`）把本仓库作为 git submodule 挂在仓库根 `harden/`，子模块指针固定到某个
+`lumbra-harden` 提交；主仓库的 `app-desktop/build.gradle.kts` 与发布 workflow 直接使用该目录（路径与拆分前一致）。
+
+```bash
+# 克隆主仓库后初始化 / 更新子模块
+git submodule update --init --recursive
+
+# 在主仓库里升级子模块到本仓库 main 最新提交
+git -C harden fetch origin && git -C harden checkout origin/main
+git add harden && git commit -m "chore(harden): bump lumbra-harden submodule"
+```
+
+- **单一源**：所有加固工具改动先在本仓库提交并推送，再回主仓库提交子模块指针；不要直接改主仓库 `harden/` 里的文件。
+- **CI 私有子模块**：主仓库 workflow 默认的 `GITHUB_TOKEN` 无权读取本私有仓库，需要在本仓库建一个只读
+  fine-grained PAT（仅 `Jayvinz/lumbra-harden`，Contents: Read），存为主仓库 secret `HARDEN_REPO_TOKEN`；
+  检出时在主仓库 checkout 之后执行：
+
+  ```yaml
+  - name: Checkout harden submodule
+    env:
+      HARDEN_REPO_TOKEN: ${{ secrets.HARDEN_REPO_TOKEN }}
+    run: |
+      git -c url."https://x-access-token:${HARDEN_REPO_TOKEN}@github.com/".insteadOf="https://github.com/" \
+        submodule update --init --recursive
+  ```
+
+  若 `HARDEN_REPO_TOKEN` 未配置，子模块目录为空，`harden` 相关任务会因找不到 `gradlew` 失败（不会静默用旧代码）。
+- 其它消费方式（`includeBuild` / `publishToMavenLocal` / 内部 Maven）见下文与 [`gradle-plugin.md`](gradle-plugin.md)。
+
 ## 2. 通用前置清单
 
 - 应用自有代码可被按类名/包名匹配（`includes` 的点分 glob）；第三方代码通常不纳入。

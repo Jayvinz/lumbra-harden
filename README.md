@@ -59,6 +59,9 @@ lumbra-harden/
 └── README.md
 ```
 
+Lumbra 主仓库把本仓库作为 git submodule 挂在 `harden/`（`git submodule update --init` 拉取；CI 需只读 PAT
+`HARDEN_REPO_TOKEN` 检出私有子模块），单一源改动流程见 [`docs/integration.md` §1.1](docs/integration.md#11-作为-git-submodule-接入主工程自用)。
+
 ## 快速开始
 
 环境要求：**JDK 17**；从源码构建还需要 **Rust（cargo）** 与 **Android SDK（含 NDK、build-tools、platform）**。
