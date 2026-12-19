@@ -94,7 +94,7 @@
   （`SelfCheck`/`Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf` 及其嵌套类）
   按每构建 seed 改名为同包随机单字母 `harden.jvm.<a..z>`，方法/字段同步改名（`<init>/<clinit>/Object` 方法、
   `Runnable.run`、JNA 接口方法名保留），全部 runtime 类剥 `SourceFile`/行号/局部变量表；契约类
-  `BootClassLoader`、`KeyMaterial`、`T4`、`StringVault`、`Vm`（含 `Vm$Program`）保留原名与原方法名。
+  `BootClassLoader`、`KeyMaterial`、`T4`、`StringVault`、`Vm`（含 `Vm$Program`）、`VmBridge` 保留原名与原方法名。
   同包改名保证 package-private 访问不变。
 - **A5-desktop（`ShellTraps.generateEntries(..., desktop=true)`，默认开，`--no-shell-traps` 关）**：host jar
   的 `harden.jvm` 下生成 26 个无人引用类：20 个诱饵（命名池优先复用被改名的旧 runtime 类名 `SelfCheck`/
@@ -121,16 +121,31 @@
     （翻译期降级为 `IF_EQ_LIT` 比较链 + `GOTO`，单条 switch 最多 200 个 case）；
   - ② long/float/double：`LADD..LXOR`、`LDIV/LREM`、`LNEG`、`LSHL/LSHR/LUSHR`、`LCMP`、`FADD..FREM`、`FNEG`、
     `FCMPL/FCMPG`、`DADD..DREM`、`DNEG`、`DCMPL/DCMPG`、全部 15 条数值转换（`I2L`…`D2F`，含 `NaN`/饱和语义）；
-  - ③ 静态成员：`GETSTATIC`/`PUTSTATIC`（全部基本类型与引用字段）、`INVOKESTATIC`（描述符任意）；
+  - ③ 静态成员：`GETSTATIC`/`PUTSTATIC`（全部基本类型与引用字段）、`INVOKESTATIC`（描述符任意）——不走反射，
+    见下「静态成员直调桥」；
   - 拒绝（保留原方法）：实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、`MONITOR*`、异常表、
     `DUP_X1/DUP_X2/SWAP/DUP2_X1/DUP2_X2`、`invokedynamic`、`multianewarray`、超限方法。
 - **栈到寄存器映射**：JVM 局部变量槽按 1:1 映射 VM 寄存器（`static` 无 `this`），操作数栈槽 i 映射到
   `maxLocals + i` 的临时寄存器；翻译前按 JVM 槽宽度（long/double 占 2 槽）在整个方法上做栈深度数据流模拟，
   深度不一致的合流、栈下溢、不可达指令、越界局部变量、超限（局部变量 48 / 栈 16 / 寄存器 64 / 指令 1024 /
   常量池 256）一律拒绝（fail-closed）。
+- **静态成员直调桥（无逐次反射）**：每个静态成员访问是一个 site，池条目编码为
+  `\u0001B\u0001<bridge 内部名>\u0001<site>`。
+  - 调用方类 C 内为每个 site 生成一个包私有 `synthetic static` helper（`harden$vm$<tag>$<siteId>`，
+    描述符 `([Ljava/lang/Object;I)Ljava/lang/Object;`），方法体是**直线代码**（无分支，故无需 StackMapTable）：
+    从 VM 寄存器数组 `regs[base + slot]` 直接读参数/待写值并拆箱，执行原始 `GETSTATIC`/`PUTSTATIC`/`INVOKESTATIC`，
+    把结果装箱返回（void 返回 `null`）。helper 位于 C 内，因此访问控制、nest-mate、`<clinit>` 触发、字段窄化、
+    异常传播与原始字节码完全一致（不再需要 `setAccessible` 或 `InvocationTargetException` 解包）。
+  - 每个包生成一个 `public final synthetic` 桥类 `<pkg>/HardenVmBridge<tag>`，实现契约接口
+    `harden/jvm/VmBridge`（`Object call(int site, Object[] regs, int base)`）：`static final INSTANCE` +
+    `tableswitch(site)` 直接调用对应 helper。桥类由 hardener 写入容器（`writer.putClass`，与受保护类同级加密），
+    不增加输入类计数。
+  - 翻译期对同一类内相同 `(kind, owner, name, desc)` 的访问去重；方法翻译失败时 pending site 回滚，不留下 helper。
+  - VM 每个池条目只解析一次 bridge（`Class.forName` 优先自身 loader、回退 TCCL；读 `INSTANCE` 字段），之后每次
+    `GETSTATIC/PUTSTATIC/INVOKESTATIC` 就是一次接口调用 `bridge.call(site, regs, base)`，无逐次分配/拷贝。
+    实测 800 万次循环：静态调用边际开销约 3 ns/次（反射实现约 21 ns/次），与一条 VM 指令同量级。
 - **程序与 stub**：程序编码为 `LMBV`（magic/version/regCount/pool/code×4 int），以容器条目 `@vm/<n>` 存储
-  （info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）。成员引用作为池条目编码为
-  `\u0001F\u0001owner\u0001name\u0001desc` / `\u0001M\u0001...`。原方法体替换为 stub：按**局部变量槽位**构造
+  （info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）。原方法体替换为 stub：按**局部变量槽位**构造
   `Object[]`（int-like → `Integer`、long → `Long`、float → `Float`、double → `Double`、引用直传；long/double 的
   第二槽留 `null`，故 VM 的 `System.arraycopy(args, 0, regs, ...)` 与槽位映射天然对齐）→
   `INVOKESTATIC harden/jvm/Vm.invoke(I[Ljava/lang/Object;)Ljava/lang/Object;` → 按返回类型拆箱/`CHECKCAST`
@@ -140,13 +155,10 @@
   Android 共用；桌面扩展指令 60–142（`OP_DIV/REM`、`I2B/C/S`、`IF_*_LIT`、`IF_ACMP_*/IFNULL/IFNONNULL`、
   `OP_CONST_LONG/FLOAT/DOUBLE`、全部转换与 long/float/double 运算、`OP_RETURN_LONG/FLOAT/DOUBLE`、
   `OP_GETSTATIC/PUTSTATIC/INVOKESTATIC`）。`OP_CONST_STR` 的池字符串在解析时 `intern()`，保持 JVM 字符串常量
-  的引用相等语义（`==`）。静态成员经反射解析并缓存：`Class.forName` 解析（TCCL 优先、回退到定义 `Vm` 的
-  loader）、按 JVMS 顺序在类/父类/接口中查找、触发声明类 `<clinit>`、`setAccessible` 兼容非 public 成员；
-  基本类型参数/字段/返回值按精确类型转换包装器（`Byte/Short/Character/Boolean` 等），
-  `InvocationTargetException` 解包后用 sneaky-throw 透传原异常（含受检异常）。
+  的引用相等语义（`==`）。
 - **顺序与契约**：T3 在 T2 之前执行，被虚拟化方法里的字符串常量进入 VM 程序的常量池（随 `@vm` 条目加密），不再
-  出现在类常量池里（也不会再进 T2 的 `@strings`）；`harden/jvm/Vm` 与 `harden/jvm/Vm$Program` 是契约类，B1 不改名，
-  且自动进入签名清单的 `runtime=` 哈希（runtime 条目 17 → 19）。
+  出现在类常量池里（也不会再进 T2 的 `@strings`）；`harden/jvm/Vm`、`harden/jvm/Vm$Program` 与
+  `harden/jvm/VmBridge` 是契约类，B1 不改名，且自动进入签名清单的 `runtime=` 哈希（runtime 条目 17 → 20）。
 
 ## 3. Android APK
 
@@ -260,10 +272,12 @@ D8 之前用 ASM `ClassRemapper` 重写 runtime jar：13 个非契约类（`AesG
 
 - 容器头：`magic "LMBHARD1" (8) | version 1 (1) | flags (1) | reserved (2) | salt (16) | count u32 BE`；
   每条目：`nameLen u16 | name UTF-8 | blobLen u32 | nonce (12) | ciphertext+GCM tag (16)`。
-- 密钥：`HKDF-SHA256(master(32), salt, info, 32)`，AAD = UTF-8；条目名：桌面为类内部名、`@strings`、`@vm/<n>`；
-  Android 为 `@dex/<n>`、`@strings`、`@vm/<n>`。各条目 info/AAD 常量见 `harden.core.ContainerFormat` 与 `T4`。
+- 密钥：`HKDF-SHA256(master(32), salt, info, 32)`，AAD = UTF-8；条目名：桌面为类内部名（含 T3 生成的
+  `<pkg>/HardenVmBridge<tag>` 桥类）、`@strings`、`@vm/<n>`；Android 为 `@dex/<n>`、`@strings`、`@vm/<n>`。
+  各条目 info/AAD 常量见 `harden.core.ContainerFormat` 与 `T4`。
 - `@strings` 明文：`u16 count` + 每条 `u16 字节长 + UTF-8`。
-- `@vm/<n>` 明文：magic `LMBV` + version + `regCount` + 常量池（UTF-8 字符串，int 常量直接编码在指令里）+ 指令流
+- `@vm/<n>` 明文：magic `LMBV` + version + `regCount` + 常量池（UTF-8 字符串：字符串常量与静态成员 site 引用
+  `\u0001B\u0001<bridge>\u0001<site>`，int 常量直接编码在指令里）+ 指令流
   （每条 4 个 int：op/a/b/c）；指令集 1–50（含 `OP_CONST_NULL=7`）由 `VmVirtualizer` / `JvmVmVirtualizer`（写入）与
   `harden.android.Vm` / `harden.jvm.Vm`（解释执行）共同定义；桌面 T3 扩展 60–142（int 补全、long/float/double、
   静态字段与 `INVOKESTATIC`）由 `JvmVmVirtualizer` 与 `harden.jvm.Vm` 定义，Android 侧不生成这些指令。

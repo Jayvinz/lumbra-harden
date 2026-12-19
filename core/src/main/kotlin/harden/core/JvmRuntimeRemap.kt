@@ -28,7 +28,9 @@ import java.util.Random
  *  - `harden/jvm/T4` (+ `open`/`probe`): JNI class/methods bound by `JNI_OnLoad` in harden_t4;
  *  - `harden/jvm/StringVault` (+ `get`): called by T2-rewritten protected classes;
  *  - `harden/jvm/Vm` (+ `invoke`/`executeProgram` and the nested `Program` holder): called by
- *    T3-rewritten virtualised method stubs (`INVOKESTATIC harden/jvm/Vm.invoke`).
+ *    T3-rewritten virtualised method stubs (`INVOKESTATIC harden/jvm/Vm.invoke`);
+ *  - `harden/jvm/VmBridge` (+ `call`): implemented by the T3-generated per-package bridge
+ *    classes and invoked by the VM for static field/method sites.
  *
  * The mapping is deterministic per build master (seed) and changes every build. Same-package
  * renames keep package-private access intact.
@@ -47,6 +49,7 @@ object JvmRuntimeRemap {
         "harden/jvm/StringVault",
         "harden/jvm/Vm",
         "harden/jvm/Vm\$Program",
+        "harden/jvm/VmBridge",
     )
 
     private val KEEP_METHOD_NAMES = setOf(

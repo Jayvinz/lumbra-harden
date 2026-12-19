@@ -15,7 +15,7 @@
 |---|---|---|
 | 类/字节码容器 | T1：命中类移出 jar，AES-256-GCM 加密进 `harden/container.bin`，Ed25519 签名清单 | 所有 `classes*.dex` 加密进 `assets/harden/payload.bin` |
 | 字符串加密 | T2：`LDC "..."` → `StringVault.get(id)`（默认开） | T2：smali 往返把 `const-string` 改为 `StringVault.get(id)`（默认开） |
-| 小 VM 虚拟化 | T3（可选，默认关）：`JvmVmVirtualizer` 把白名单内的静态方法（int-like/long/float/double 与引用/数组参数和返回；常量、局部变量、`POP/POP2/DUP/DUP2`、int 算术含 `IDIV/IREM` 与窄化转换、long/float/double 算术/转换/比较、分支、`TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；拒绝实例成员、`new`、数组创建/访问、try-catch、monitor、invokedynamic）编译为 `LMBV` 程序存容器加密条目 `@vm/<n>`，原方法替换为 `harden.jvm.Vm.invoke` stub（`--vm-auto` / `--vm-method` / `--vm-include` / `--vm-max`；在 T2 之前执行） | T3：极小静态方法翻译为 `LMBV` 字节码，`Vm.invoke` 解释执行（`--vm-auto` / `--vm-method`） |
+| 小 VM 虚拟化 | T3（可选，默认关）：`JvmVmVirtualizer` 把白名单内的静态方法（int-like/long/float/double 与引用/数组参数和返回；常量、局部变量、`POP/POP2/DUP/DUP2`、int 算术含 `IDIV/IREM` 与窄化转换、long/float/double 算术/转换/比较、分支、`TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；拒绝实例成员、`new`、数组创建/访问、try-catch、monitor、invokedynamic）编译为 `LMBV` 程序存容器加密条目 `@vm/<n>`，原方法替换为 `harden.jvm.Vm.invoke` stub（`--vm-auto` / `--vm-method` / `--vm-include` / `--vm-max`；在 T2 之前执行）。静态成员不走反射：每包生成一个 `VmBridge` 实现，调用方类内生成直调 helper（原始 `GETSTATIC/PUTSTATIC/INVOKESTATIC` 指令），VM 直接传寄存器数组+基址，无逐次分配/拷贝 | T3：极小静态方法翻译为 `LMBV` 字节码，`Vm.invoke` 解释执行（`--vm-auto` / `--vm-method`） |
 | 原生解密核 | T4：Rust `harden_t4`，HKDF + AES-GCM + 全平台原生调试探测；每构建 master patch 进 `.rodata`；加载前校验 jar 内哈希 | T4：`libharden.so`（C，自带 SHA-256/HMAC/HKDF/AES-GCM），master patch 进 `.harden_master` |
 | 动态注册 / 隐藏导出 | A1：`JNI_OnLoad` + `RegisterNatives`（导出表仅 `JNI_OnLoad`，无 `Java_harden_jvm_T4_*` 符号）；原生库以 0700/0600 私有临时文件加载，POSIX 上加载后立即 unlink | A1：`JNI_OnLoad` + `RegisterNatives`，库内无 `Java_harden_android_*` 符号 |
 | 运行时保护 | 自定义 `BootClassLoader`、启动参数/环境变量/类加载器自检、签名清单（容器 + 每个 runtime 类 + native 库哈希）、4 秒首检 + 每 10 秒周期复检、强制策略（exit 87） | 全屏 `AppComponentFactory` 接管；b2（unlinked fd，`/proc/self/fd/N`）/ b1（`InMemoryDexClassLoader`）/ disk 三级路由，失败自动降级并双重校验 |
@@ -40,7 +40,10 @@ spawn 均正向触发并写事件日志后杀进程；桌面 release 镜像（Pr
 `run` 与 `runHardened` 输出一致；CLI `--vm-auto` 冒烟 3 个方法（含被 includes 命中的 `PublicApi`），加固产物同样可运行。
 桌面 T3 扩展（2026-12-19）：补齐 int 语义（`IDIV/IREM`、`I2B/I2C/I2S`、`TABLESWITCH/LOOKUPSWITCH`）、
 long/float/double（算术、转换、`LCMP/FCMPL/FCMPG/DCMPL/DCMPG`、NaN/±∞）与静态字段 + `INVOKESTATIC`
-（反射解析、类初始化、包装器适配、原异常透传）；`:core:test` 59 例（新增 `JvmVmExtendedOpsTest` 3 例）。
+（每包生成 `VmBridge` + 调用方类内直调 helper，无逐次反射；类初始化、访问控制、包装器适配、原异常透传
+均按调用方字节码语义）；`:core:test` 59 例（新增 `JvmVmExtendedOpsTest` 3 例）。实测同一 800 万次
+循环调用静态 helper 的虚拟化方法：静态调用边际开销从约 21 ns/次（反射）降到约 3 ns/次（与一条 VM 指令
+同量级），整个循环从约 57–59 ns/次降到约 26 ns/次（约 2.2×；无静态调用的同构循环约 23 ns/次）。
 
 ## 仓库结构
 

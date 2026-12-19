@@ -90,9 +90,12 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
   `LCMP/FCMPL/FCMPG/DCMPL/DCMPG`（含 NaN/±∞/-0.0）、全部数值转换（含 NaN/饱和）、long/double 参数与返回值、
   多参数槽位布局；③ 静态成员——`GETSTATIC/PUTSTATIC` 全部基本类型 + String、`DUP`/`DUP2` 复合赋值、`<clinit>` 初始化、
   `INVOKESTATIC` 同类 private / 其他类 package-private / JDK `Math`/`Integer`、包装器适配（byte/short/char/boolean）、
-  受检与非受检异常透传、字符串 intern 引用相等；加固 jar 端到端 36 个方法虚拟化后 plain 与 hardened 输出逐行一致）；
-- 桌面加固 v2 `JvmDesktopHardeningTest`（5 例：B1-desktop 13 类改名 + debug 剥除、契约类保留（含 `Vm`/`Vm$Program`）、
-  清单覆盖 19 个 runtime 条目 + 1 个 native 库哈希且逐一匹配、`harden_t4` 无 `Java_harden_jvm_T4_*` 导出但有 `JNI_OnLoad`、
+  受检与非受检异常透传、字符串 intern 引用相等；直调桥验证——调用方类内生成 `harden$vm$<tag>$<n>` helper 且含
+  `INVOKESTATIC demo/Helper.add` 直调指令、`vm.bridgeClasses()` 生成实现 `harden/jvm/VmBridge` 的桥类（`INSTANCE` +
+  `call(I[Ljava/lang/Object;I)Ljava/lang/Object;`）、容器内含 `demo/HardenVmBridge*` 条目；加固 jar 端到端 34 个方法
+  虚拟化后 plain 与 hardened 输出逐行一致）；
+- 桌面加固 v2 `JvmDesktopHardeningTest`（5 例：B1-desktop 13 类改名 + debug 剥除、契约类保留（含 `Vm`/`Vm$Program`/
+  `VmBridge`）、清单覆盖 20 个 runtime 条目 + 1 个 native 库哈希且逐一匹配、`harden_t4` 无 `Java_harden_jvm_T4_*` 导出但有 `JNI_OnLoad`、
   26 个 `harden.jvm` 陷阱类含声明/水印/container 与 native 拟真；篡改 AesGcm 条目 → report-only 报
   `runtime-class-modified` 继续运行、enforce 构建 exit 87 并落事件日志；`JAVA_TOOL_OPTIONS` 隐藏 JDWP →
   `env-agent-option`；`--no-runtime-obfuscation`/`--no-shell-traps` 关闭后保留旧 runtime 名且无陷阱；两次构建的
@@ -148,8 +151,10 @@ env -i PATH="$PATH" HOME="$HOME" GRADLE_USER_HOME="G:\.gradle" \
   `checksum`），`run` 与 `runHardened` 输出一致（`checksum=-513607657`）；CLI `--vm-auto` 冒烟 3 个方法 / 容器 6 条
   （3 类 + 3 `@vm`），加固产物运行输出一致；示例 jar 内 `Vm.class`/`Vm$Program.class` 存在且清单含其 `runtime=` 哈希；
 - 桌面 T3 扩展（2026-12-19）：`JvmVmExtendedOpsTest` 覆盖 ① int 补全 / ② long/float/double / ③ 静态字段 +
-  `INVOKESTATIC`（含异常透传与 intern 语义）；加固 jar 端到端把 `Ops`/`State`/`Caller`/`Helper`/`Init` 共 36 个方法
-  虚拟化后，plain 与 hardened 输出逐行一致；`:core:test` 56 → **59 例**、`:gradle-plugin:test` 4 例全过；
+  `INVOKESTATIC`（含异常透传与 intern 语义）；静态成员改走生成 `VmBridge` + 调用方类内直调 helper（无逐次反射；
+  实测 800 万次循环静态调用边际开销约 21 → 约 3 ns/次，整个循环约 57–59 → 约 26 ns/次）；加固 jar 端到端把
+  `Ops`/`State`/`Caller`/`Helper`/`Init` 共 34 个方法虚拟化后，plain 与 hardened 输出逐行一致；`:core:test` 56 →
+  **59 例**、`:gradle-plugin:test` 4 例全过；
 - Linux/macOS 原生探测与 cargo 构建未实机验证。
 
 ## 5. 发布与版本

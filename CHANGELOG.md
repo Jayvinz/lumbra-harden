@@ -12,17 +12,26 @@
   long 算术/位运算/`LCMP`、float/double 算术/`FNEG`/`DNEG`/`FCMPL/FCMPG/DCMPL/DCMPG`（NaN 语义按 JVM）、
   `OP_RETURN_LONG/FLOAT/DOUBLE`；`POP2`/`DUP`/`DUP2` 按槽处理。
 - **③ 静态字段与 `INVOKESTATIC`**：`OP_GETSTATIC`/`OP_PUTSTATIC`/`OP_INVOKESTATIC`，成员引用编码进程序常量池
-  （`\u0001F|M\u0001owner\u0001name\u0001desc`）；运行时反射解析并缓存，触发声明类 `<clinit>`、按精确类型适配包装器
-  （byte/short/char/boolean/long/float/double）、`setAccessible` 支持非 public 成员、`InvocationTargetException`
-  解包透传原异常（含受检异常）。
+  （`\u0001B\u0001<bridge>\u0001<site>`）。**静态成员不走反射**：翻译器为每个包生成一个 `harden.jvm.VmBridge`
+  实现（契约接口，B1 保留；`INSTANCE` + `call(int, Object[], int)` tableswitch 分发），并在调用方类内为每个成员
+  访问生成一个包私有 synthetic 直调 helper（内部就是原始 `GETSTATIC`/`PUTSTATIC`/`INVOKESTATIC` 指令，直读 VM
+  寄存器数组 `regs[base + slot]`，无参数数组分配/拷贝）；VM 每个池条目解析一次 bridge 实例，之后每次访问只是一次
+  接口调用。因此访问控制、nest-mate、类初始化（`<clinit>`）、包装器适配与原异常透传都按调用方字节码语义由 JVM
+  直接执行，不再需要 `setAccessible`/`InvocationTargetException` 解包，也没有 JDK 强封装限制。
 - **字符串常量 intern**：VM 解析常量池时 `intern()`，保持 `LDC` 字符串的引用相等（`==`）语义。
 - **stub 扩展**：参数数组按局部变量槽位布局（long/double 第二槽留空），支持 long/float/double/引用返回拆箱与精确
   `CHECKCAST`（含数组描述符）；`maxStack` 6。
-- **测试**：新增 `JvmVmExtendedOpsTest` 3 例（int/long/float/double 语义逐值对比 + 静态字段/静态调用与异常 + 加固 jar
-  端到端 36 方法）；`JvmVmVirtualizerTest` 同步 `wide`/`switchy` 改为可虚拟化；`:core:test` 56 → **59 例**，
-  `:gradle-plugin:test` 4 例；示例 `examples/jvm-client` 输出不变（`2 vm methods`）。
+- **性能（实测，800 万次循环调用静态 helper 的虚拟化方法）**：静态调用边际开销从约 21 ns/次（反射）降到约 3 ns/次
+  （与一条 VM 指令同量级），整个循环约 57–59 ns/次 → 约 26 ns/次（约 2.2×；无静态调用的同构循环约 23 ns/次）。
+  桥接类与 helper 进入容器（`protected classes` 计数不变，`container entries` 每包 +1）。
+- **测试**：新增 `JvmVmExtendedOpsTest` 3 例（int/long/float/double 语义逐值对比 + 静态字段/静态调用与异常 +
+  加固 jar 端到端 34 方法）；`JvmVmVirtualizerTest` 同步 `wide`/`switchy` 改为可虚拟化；`:core:test` 56 → **59 例**，
+  `:gradle-plugin:test` 4 例；示例 `examples/jvm-client` 输出不变（`2 vm methods`）；`JvmDesktopHardeningTest` 契约类
+  清单加入 `VmBridge`（runtime 条目 19 → 20）。
 - **边界**：实例成员、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 仍拒绝；
-  静态成员调用走反射（每次调用有反射开销）；`INVOKESTATIC` 目标本身被虚拟化时嵌套 VM 调用；默认关闭不变。
+  静态成员 helper/bridge 在解密后的调用方类里会暴露被访问的静态成员符号（控制流与参数仍在 VM 程序内）；
+  虚拟化方法整体仍是解释执行（同构空循环约 23 ns/次 vs 原生 <1 ns/次），T3 仍只适合小工具方法、非热路径；
+  `INVOKESTATIC` 目标本身被虚拟化时是嵌套 VM 调用；默认关闭不变。
 
 ## 未发布 — 桌面 JVM T3 小 VM（2026-12-19）
 

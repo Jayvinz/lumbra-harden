@@ -175,11 +175,11 @@ class JvmDesktopHardeningTest {
         assertTrue(result.shellTrapWatermark.startsWith(ShellTraps.WATERMARK_PREFIX))
         assertEquals(ShellTraps.WATERMARK_PREFIX.length + 16, result.shellTrapWatermark.length)
 
-        // Manifest covers every runtime class (16 runtime + generated KeyMaterial + Vm/Vm$Program) and the native lib.
-        assertEquals(19, runtimeLines.size)
+        // Manifest covers every runtime class (16 runtime + generated KeyMaterial + Vm/Vm$Program/VmBridge) and the native lib.
+        assertEquals(20, runtimeLines.size)
         assertEquals(1, nativeLines.size)
         val runtimeNames = runtimeLines.map { it.name }.toSet()
-        for (contract in listOf("BootClassLoader", "KeyMaterial", "T4", "StringVault", "Vm", "Vm\$Program")) {
+        for (contract in listOf("BootClassLoader", "KeyMaterial", "T4", "StringVault", "Vm", "Vm\$Program", "VmBridge")) {
             assertTrue("contract runtime class missing from manifest: $contract", runtimeNames.contains("harden/jvm/$contract.class"))
         }
         for (old in listOf("SelfCheck", "Container", "Enforcer", "EventReporter", "NativeProbe", "JnaProbe", "AesGcm", "Hkdf")) {
@@ -304,7 +304,7 @@ class JvmDesktopHardeningTest {
         }
         assertFalse(entries.containsKey("harden/jvm/ProprietaryNotice.class"))
         val runtimeLines = manifestLines(entries).filter { it.kind == "runtime" }
-        assertEquals(19, runtimeLines.size)
+        assertEquals(20, runtimeLines.size)
         val r = runHardened(output)
         assertEquals(r.combined, 0, r.exit)
         assertTrue(r.stdout.contains("main:hidden-secret"))

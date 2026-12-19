@@ -46,10 +46,11 @@ harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob
   `TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；**拒绝**实例字段/方法、`new`、数组创建/访问、
   `CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 等（保留原方法）。被选中的方法体编译为 `LMBV`
   程序存容器加密条目 `@vm/<n>`，原方法替换为 `harden.jvm.Vm.invoke` stub；T3 在 T2 之前执行，虚拟化方法里的
-  字符串进入 VM 常量池。静态成员通过反射解析（触发类初始化、适配包装器、透传原异常），字符串常量保持 JVM intern
-  语义（引用相等 `==` 与原来一致）。
+  字符串进入 VM 常量池。静态成员不走反射：每包生成一个 `VmBridge` 实现（容器内新增一条类条目），调用方类内生成
+  直调 helper（原始 `GETSTATIC/PUTSTATIC/INVOKESTATIC` 指令），类初始化、访问控制、包装器适配与原异常透传按
+  调用方字节码语义由 JVM 直接执行；字符串常量保持 JVM intern 语义（引用相等 `==` 与原来一致）。
 - `--no-runtime-obfuscation`：关闭 B1-desktop（默认开：13 个非契约 runtime 类改短名 + 剥 debug；契约
-  `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm` 保留）。
+  `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm`/`VmBridge` 保留）。
 - `--no-shell-traps`：关闭 A5-desktop 陷阱（默认开：26 个陷阱类 + `ProprietaryNotice` + 水印）；
   `--copyright-holder <name>` 覆盖声明里的版权持有人（默认 `Lumbra`）。
 - 启动加固后的 jar 必须带 `-Djava.system.class.loader=harden.jvm.BootClassLoader`；正式包还应带

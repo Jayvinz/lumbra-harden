@@ -2,6 +2,7 @@ package harden.core
 
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Label
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
 import org.objectweb.asm.tree.AbstractInsnNode
@@ -25,6 +26,7 @@ import org.objectweb.asm.tree.VarInsnNode
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.util.IdentityHashMap
+import java.util.UUID
 
 /**
  * T3-desktop: JVM bytecode mini-VM translator.
@@ -45,6 +47,14 @@ import java.util.IdentityHashMap
  *  - rejected: instance fields/methods, `new`, arrays, CHECKCAST/INSTANCEOF, MONITOR*, try-catch,
  *    DUP_X1/DUP_X2/SWAP/DUP2_X1/DUP2_X2, invokedynamic, multianewarray, wide locals.
  *
+ * Static field/method accesses do not use reflection at run time. Each access becomes a site on a
+ * per-package generated `harden.jvm.VmBridge` implementation; the caller class receives a tiny
+ * straight-line synthetic helper method that executes the original direct JVM instruction (so
+ * access control, nest-mate access, class initialisation and exception propagation match the
+ * caller bytecode), and the bridge's `call(int, Object[], int)` dispatches the site index to it.
+ * The VM resolves the bridge instance once per program and passes its register array + base
+ * index directly through the `VmBridge` interface (no argument array copy per call).
+ *
  * JVM local slots map 1:1 to VM registers (static methods have no `this`; a long/double value
  * lives in the register of its first slot and the second slot is unused). Operand-stack slots map
  * to temporary registers after the locals (`maxLocals + stackIndex`). The translator simulates
@@ -60,10 +70,77 @@ class JvmVmVirtualizer(
 ) {
     private val magic = 0x4C4D4256 // "LMBV"
     private val version = 1
+    private val bridgeTag: String = UUID.randomUUID().toString().replace("-", "").take(8)
 
     /** "owner#method" (slash internal name) -> program id, for tests and diagnostics. */
     private val ids = LinkedHashMap<String, Int>()
     val programIds: Map<String, Int> get() = ids
+
+    private enum class SiteKind { GETSTATIC, PUTSTATIC, INVOKESTATIC }
+
+    /** One static field/method access inside a virtualised method, materialised as a direct-call helper. */
+    private class Site(
+        val kind: SiteKind,
+        val caller: String,
+        val owner: String,
+        val name: String,
+        val desc: String,
+        val argSlots: Int,
+    )
+
+    private class PendingSite(val key: String, val site: Site)
+
+    /** One generated `VmBridge` implementation per package, collecting the package's sites. */
+    private class PackageBridge(val internalName: String) {
+        val sites = ArrayList<Site>()
+    }
+
+    private val packageBridges = LinkedHashMap<String, PackageBridge>()
+
+    /**
+     * Per-class transaction while translating methods: sites discovered by one method stay pending
+     * until the method translates successfully, so a rejected method leaves no helper behind.
+     */
+    private inner class ClassContext(val caller: String, val bridge: PackageBridge, val node: ClassNode) {
+        private val committed = HashMap<String, Int>()
+        private var pending: ArrayList<PendingSite>? = null
+        private var pendingIds: HashMap<String, Int>? = null
+
+        fun beginMethod() {
+            pending = ArrayList()
+            pendingIds = HashMap()
+        }
+
+        fun rollback() {
+            pending = null
+            pendingIds = null
+        }
+
+        fun siteIdFor(kind: SiteKind, owner: String, name: String, desc: String, argSlots: Int): Int {
+            val key = kind.name + "\u0002" + owner + "\u0002" + name + "\u0002" + desc
+            committed[key]?.let { return it }
+            val ids = pendingIds ?: error("no active method translation")
+            ids[key]?.let { return it }
+            val list = pending ?: error("no active method translation")
+            val id = bridge.sites.size + list.size
+            ids[key] = id
+            list.add(PendingSite(key, Site(kind, caller, owner, name, desc, argSlots)))
+            return id
+        }
+
+        fun commit() {
+            val list = pending ?: return
+            val base = bridge.sites.size
+            for (i in list.indices) {
+                val ps = list[i]
+                bridge.sites.add(ps.site)
+                committed[ps.key] = base + i
+                node.methods.add(buildHelper(ps.site, base + i))
+            }
+            pending = null
+            pendingIds = null
+        }
+    }
 
     private class Raw(val op: Int, var a: Int = 0, var b: Int = 0, var c: Int = 0, val target: LabelNode? = null)
 
@@ -103,7 +180,8 @@ class JvmVmVirtualizer(
         if (!autoAllowed && explicit.isEmpty()) return classBytes
 
         var changed = false
-        for (method in node.methods) {
+        val ctx = ClassContext(node.name, bridgeFor(node.name), node)
+        for (method in node.methods.toList()) {
             if (table.size >= maxMethods) break
             val key = "${node.name}#${method.name}"
             val selected = explicit.contains(key) ||
@@ -115,14 +193,20 @@ class JvmVmVirtualizer(
             } catch (_: Reject) {
                 null
             } ?: continue
+            ctx.beginMethod()
             val program = try {
-                translate(node, method, shape)
+                translate(method, shape, ctx)
             } catch (_: Reject) {
                 null
             } catch (_: Throwable) {
                 null
-            } ?: continue
+            }
+            if (program == null) {
+                ctx.rollback()
+                continue
+            }
             val id = table.add(program)
+            ctx.commit()
             replaceWithStub(method, id, shape)
             ids[key] = id
             changed = true
@@ -131,6 +215,32 @@ class JvmVmVirtualizer(
         val writer = ClassWriter(0)
         node.accept(writer)
         return writer.toByteArray()
+    }
+
+    private fun packageOf(internalName: String): String {
+        val slash = internalName.lastIndexOf('/')
+        return if (slash < 0) "" else internalName.substring(0, slash + 1)
+    }
+
+    private fun bridgeFor(caller: String): PackageBridge {
+        val pkg = packageOf(caller)
+        return packageBridges.getOrPut(pkg) {
+            PackageBridge(pkg + "HardenVmBridge$" + bridgeTag)
+        }
+    }
+
+    /**
+     * Generated bridge classes (internal name -> class bytes) for every package whose protected
+     * classes contain at least one static field/method site. The hardener stores these in the
+     * container next to the protected classes.
+     */
+    fun bridgeClasses(): Map<String, ByteArray> {
+        val out = LinkedHashMap<String, ByteArray>()
+        for (bridge in packageBridges.values) {
+            if (bridge.sites.isEmpty()) continue
+            out[bridge.internalName] = buildBridgeClass(bridge)
+        }
+        return out
     }
 
     private fun isAutoCandidate(method: MethodNode): Boolean {
@@ -267,7 +377,7 @@ class JvmVmVirtualizer(
         }
     }
 
-    private fun translate(node: ClassNode, method: MethodNode, shape: Shape): ByteArray {
+    private fun translate(method: MethodNode, shape: Shape, ctx: ClassContext): ByteArray {
         val access = method.access
         if (access and Opcodes.ACC_STATIC == 0) fail()
         if (access and (Opcodes.ACC_ABSTRACT or Opcodes.ACC_NATIVE or Opcodes.ACC_SYNCHRONIZED or
@@ -608,15 +718,17 @@ class JvmVmVirtualizer(
                         op == Opcodes.GETSTATIC -> {
                             val f = insn as FieldInsnNode
                             val width = typeSlots(Type.getType(f.desc))
-                            val pidx = poolRef(fieldRef(f.owner, f.name, f.desc))
-                            out.add(Raw(OP_GETSTATIC, a = s(d), b = pidx))
                             if (width < 1) fail()
+                            val siteId = ctx.siteIdFor(SiteKind.GETSTATIC, f.owner, f.name, f.desc, 0)
+                            val pidx = poolRef(siteRef(ctx.bridge.internalName, siteId))
+                            out.add(Raw(OP_GETSTATIC, a = s(d), b = pidx))
                         }
                         op == Opcodes.PUTSTATIC -> {
                             val f = insn as FieldInsnNode
                             val width = typeSlots(Type.getType(f.desc))
                             if (width < 1 || d < width) fail()
-                            val pidx = poolRef(fieldRef(f.owner, f.name, f.desc))
+                            val siteId = ctx.siteIdFor(SiteKind.PUTSTATIC, f.owner, f.name, f.desc, 0)
+                            val pidx = poolRef(siteRef(ctx.bridge.internalName, siteId))
                             out.add(Raw(OP_PUTSTATIC, a = s(d - width), b = pidx))
                         }
                         op == Opcodes.INVOKESTATIC -> {
@@ -624,7 +736,8 @@ class JvmVmVirtualizer(
                             if (m.name.startsWith("<")) fail()
                             val aSlots = argSlots(m.desc)
                             if (d < aSlots) fail()
-                            val pidx = poolRef(methodRef(m.owner, m.name, m.desc))
+                            val siteId = ctx.siteIdFor(SiteKind.INVOKESTATIC, m.owner, m.name, m.desc, aSlots)
+                            val pidx = poolRef(siteRef(ctx.bridge.internalName, siteId))
                             out.add(Raw(OP_INVOKESTATIC, a = s(d - aSlots), b = pidx))
                         }
                         op == Opcodes.RETURN -> {
@@ -793,11 +906,186 @@ class JvmVmVirtualizer(
         method.maxLocals = argsSlot + 1
     }
 
-    private fun fieldRef(owner: String, name: String, desc: String): String =
-        "$REF_SEP" + "F" + REF_SEP + owner + REF_SEP + name + REF_SEP + desc
+    private fun siteRef(bridgeInternal: String, siteId: Int): String =
+        "$REF_SEP" + "B" + REF_SEP + bridgeInternal + REF_SEP + siteId
 
-    private fun methodRef(owner: String, name: String, desc: String): String =
-        "$REF_SEP" + "M" + REF_SEP + owner + REF_SEP + name + REF_SEP + desc
+    private fun helperName(siteId: Int): String = "harden\$vm\$$bridgeTag\$$siteId"
+
+    /**
+     * Builds the package-private helper method added to the caller class for one static member
+     * site. It executes the original direct GETSTATIC/PUTSTATIC/INVOKESTATIC instruction, so
+     * access checks, nest-mate access, class initialisation and exception propagation are exactly
+     * those of the caller's own bytecode. The method is straight-line (no branch targets), so it
+     * needs no stack map frames regardless of the caller's class file version.
+     */
+    private fun buildHelper(site: Site, siteId: Int): MethodNode {
+        val mn = MethodNode(
+            Opcodes.ACC_STATIC or Opcodes.ACC_SYNTHETIC,
+            helperName(siteId),
+            HELPER_DESC,
+            null,
+            null,
+        )
+        val list = InsnList()
+        val fieldType = Type.getType(site.desc)
+        when (site.kind) {
+            SiteKind.GETSTATIC -> {
+                list.add(FieldInsnNode(Opcodes.GETSTATIC, site.owner, site.name, site.desc))
+                box(list, fieldType)
+                list.add(InsnNode(Opcodes.ARETURN))
+                mn.maxStack = 2
+                mn.maxLocals = 2
+            }
+            SiteKind.PUTSTATIC -> {
+                // Value lives in regs[base] (the first slot for long/double).
+                list.add(VarInsnNode(Opcodes.ALOAD, 0))
+                list.add(VarInsnNode(Opcodes.ILOAD, 1))
+                list.add(InsnNode(Opcodes.AALOAD))
+                unbox(list, fieldType)
+                list.add(FieldInsnNode(Opcodes.PUTSTATIC, site.owner, site.name, site.desc))
+                list.add(InsnNode(Opcodes.ACONST_NULL))
+                list.add(InsnNode(Opcodes.ARETURN))
+                mn.maxStack = 2
+                mn.maxLocals = 2
+            }
+            SiteKind.INVOKESTATIC -> {
+                // Arguments are read in place from regs[base + slot] (long/double in their first slot).
+                var slot = 0
+                for (t in Type.getArgumentTypes(site.desc)) {
+                    list.add(VarInsnNode(Opcodes.ALOAD, 0))
+                    list.add(VarInsnNode(Opcodes.ILOAD, 1))
+                    list.add(LdcInsnNode(Integer.valueOf(slot)))
+                    list.add(InsnNode(Opcodes.IADD))
+                    list.add(InsnNode(Opcodes.AALOAD))
+                    unbox(list, t)
+                    slot += typeSlots(t)
+                }
+                list.add(MethodInsnNode(Opcodes.INVOKESTATIC, site.owner, site.name, site.desc, false))
+                val ret = Type.getReturnType(site.desc)
+                if (ret == Type.VOID_TYPE) {
+                    list.add(InsnNode(Opcodes.ACONST_NULL))
+                } else {
+                    box(list, ret)
+                }
+                list.add(InsnNode(Opcodes.ARETURN))
+                mn.maxStack = maxOf(4, site.argSlots + 4)
+                mn.maxLocals = 2
+            }
+        }
+        mn.instructions = list
+        return mn
+    }
+
+    /** Converts a VM register value (int-like = Integer) to the JVM stack type of [t]. */
+    private fun unbox(list: InsnList, t: Type) {
+        when {
+            isIntLike(t) -> {
+                list.add(TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Integer"))
+                list.add(MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Integer", "intValue", "()I", false))
+            }
+            t.sort == Type.LONG -> {
+                list.add(TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Long"))
+                list.add(MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Long", "longValue", "()J", false))
+            }
+            t.sort == Type.FLOAT -> {
+                list.add(TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Float"))
+                list.add(MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Float", "floatValue", "()F", false))
+            }
+            t.sort == Type.DOUBLE -> {
+                list.add(TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Double"))
+                list.add(MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/Double", "doubleValue", "()D", false))
+            }
+            t.sort == Type.OBJECT -> list.add(TypeInsnNode(Opcodes.CHECKCAST, t.internalName))
+            t.sort == Type.ARRAY -> list.add(TypeInsnNode(Opcodes.CHECKCAST, t.descriptor))
+            else -> fail()
+        }
+    }
+
+    /** Converts a JVM value of type [t] (int-like stays int on the stack) to its VM register form. */
+    private fun box(list: InsnList, t: Type) {
+        when {
+            isIntLike(t) -> list.add(
+                MethodInsnNode(
+                    Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false,
+                )
+            )
+            t.sort == Type.LONG -> list.add(
+                MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", false)
+            )
+            t.sort == Type.FLOAT -> list.add(
+                MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", false)
+            )
+            t.sort == Type.DOUBLE -> list.add(
+                MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", false)
+            )
+            t.sort == Type.OBJECT || t.sort == Type.ARRAY -> {}
+            else -> fail()
+        }
+    }
+
+    /**
+     * Emits the `VmBridge` implementation for one package: a final synthetic class with a static
+     * `INSTANCE` and a `call(int, Object[], int)` method that dispatches each site index to the caller's
+     * generated helper via a plain tableswitch + static call. The VM invokes `call` through the
+     * `harden.jvm.VmBridge` interface, which the JIT inlines / devirtualises like any other
+     * interface call.
+     */
+    private fun buildBridgeClass(bridge: PackageBridge): ByteArray {
+        val internal = bridge.internalName
+        val cw = object : ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+            override fun getCommonSuperClass(type1: String, type2: String): String = "java/lang/Object"
+        }
+        cw.visit(
+            Opcodes.V1_8,
+            Opcodes.ACC_PUBLIC or Opcodes.ACC_FINAL or Opcodes.ACC_SUPER or Opcodes.ACC_SYNTHETIC,
+            internal, null, "java/lang/Object", arrayOf(VM_BRIDGE),
+        )
+        cw.visitField(
+            Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC or Opcodes.ACC_FINAL,
+            "INSTANCE", "L$VM_BRIDGE;", null, null,
+        ).visitEnd()
+        val init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null)
+        init.visitCode()
+        init.visitVarInsn(Opcodes.ALOAD, 0)
+        init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false)
+        init.visitInsn(Opcodes.RETURN)
+        init.visitMaxs(1, 1)
+        init.visitEnd()
+        val clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null)
+        clinit.visitCode()
+        clinit.visitTypeInsn(Opcodes.NEW, internal)
+        clinit.visitInsn(Opcodes.DUP)
+        clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, internal, "<init>", "()V", false)
+        clinit.visitFieldInsn(Opcodes.PUTSTATIC, internal, "INSTANCE", "L$VM_BRIDGE;")
+        clinit.visitInsn(Opcodes.RETURN)
+        clinit.visitMaxs(2, 0)
+        clinit.visitEnd()
+        val call = cw.visitMethod(
+            Opcodes.ACC_PUBLIC, "call", "(I[Ljava/lang/Object;I)Ljava/lang/Object;", null, null,
+        )
+        call.visitCode()
+        val n = bridge.sites.size
+        val labels = Array(n) { Label() }
+        val dflt = Label()
+        call.visitVarInsn(Opcodes.ILOAD, 1)
+        call.visitTableSwitchInsn(0, n - 1, dflt, *labels)
+        for (i in 0 until n) {
+            call.visitLabel(labels[i])
+            call.visitVarInsn(Opcodes.ALOAD, 2)
+            call.visitVarInsn(Opcodes.ILOAD, 3)
+            call.visitMethodInsn(Opcodes.INVOKESTATIC, bridge.sites[i].caller, helperName(i), HELPER_DESC, false)
+            call.visitInsn(Opcodes.ARETURN)
+        }
+        call.visitLabel(dflt)
+        call.visitTypeInsn(Opcodes.NEW, "java/lang/IllegalStateException")
+        call.visitInsn(Opcodes.DUP)
+        call.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false)
+        call.visitInsn(Opcodes.ATHROW)
+        call.visitMaxs(2, 4)
+        call.visitEnd()
+        cw.visitEnd()
+        return cw.toByteArray()
+    }
 
     companion object {
         // LMBV opcodes: 1–50 are shared with harden.android.Vm / harden.jvm.Vm; 60+ are the
@@ -906,6 +1194,8 @@ class JvmVmVirtualizer(
         private const val OP_INVOKESTATIC = 142
 
         private const val REF_SEP = "\u0001"
+        private const val HELPER_DESC = "([Ljava/lang/Object;I)Ljava/lang/Object;"
+        private const val VM_BRIDGE = "harden/jvm/VmBridge"
         private const val MAX_LOCALS = 48
         private const val MAX_STACK = 16
         private const val MAX_REGS = 64

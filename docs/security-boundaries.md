@@ -98,7 +98,8 @@
     同一个包内（换子包会 package-private `IllegalAccessError`）；`--no-runtime-obfuscation` 可关。
     桌面端 B1（`JvmRuntimeRemap`）同理：13 个非契约 runtime 类改成 `harden.jvm.<单字母>` 并同步改方法/字段名、
     剥 debug；契约 `BootClassLoader`（`-Djava.system.class.loader` 指定）、`KeyMaterial`（生成类）、`T4`（JNI 绑定）、
-    `StringVault`（T2 改写后的 `get(I)` 调用目标）保留；JNA 接口方法名与 `Runnable.run` 等平台覆盖方法保留。
+    `StringVault`（T2 改写后的 `get(I)` 调用目标）、`Vm`（含 `Vm$Program`，T3 stub 调用目标）、`VmBridge`（T3 生成的
+    静态成员桥实现接口）保留；JNA 接口方法名与 `Runnable.run` 等平台覆盖方法保留。
     逻辑仍可读（例如在单字母类里能认出 AES-GCM/清单校验调用），只抬高阅读与打补丁定位成本。
 
 14. **T2/T3 边界与性能**
@@ -107,14 +108,21 @@
     （int/String 常量、算术、分支、返回）；**桌面 T3（2026-12-19 扩展）**额外覆盖 int 补全（`IDIV/IREM`、`I2B/I2C/I2S`、
     `TABLESWITCH/LOOKUPSWITCH`）、long/float/double（算术/转换/`LCMP/FCMPL/FCMPG/DCMPL/DCMPG`）、`GETSTATIC/PUTSTATIC`、
     `INVOKESTATIC` 与引用分支，**仍拒绝**实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、
-    monitor、`invokedynamic`（保留原方法）。T3 只替换方法体，不做类改名或控制流混淆；每次调用有装箱与解释执行开销，
-    静态成员调用还走反射（`Method.invoke` / `Field.get|set`），比原生调用慢一个量级，热路径慎用。
+    monitor、`invokedynamic`（保留原方法）。T3 只替换方法体，不做类改名或控制流混淆；虚拟化方法整体是解释执行
+    （含装箱），实测同构空循环约 23 ns/次（原生 <1 ns/次），仍只适合小工具方法、热路径慎用。
+    静态成员**不走反射**：每包生成一个实现 `harden.jvm.VmBridge` 的桥类（`call(int, Object[], int)` + tableswitch），
+    调用方类内为每个 site 生成包私有 `synthetic static` 直调 helper（内部就是原始 `GETSTATIC/PUTSTATIC/INVOKESTATIC`，
+    从 VM 寄存器数组按槽位直读参数），桥类随受保护类一起加密进容器。因此访问控制、nest-mate、`<clinit>` 触发、
+    字段窄化、包装器适配与原异常透传都由 JVM 按调用方字节码语义执行（没有 `setAccessible`、JDK 强封装或
+    `InvocationTargetException` 问题）。实测 800 万次循环调用静态 helper：静态调用边际开销约 3 ns/次（反射实现
+    约 21 ns/次），整个循环约 57–59 → 约 26 ns/次（约 2.2×）；剩余开销是 VM 边界本身（与一条 VM 指令同量级）。
     桌面 T3 与 Android 共用 `LMBV` 格式与 1–50 指令集（`OP_CONST_NULL=7` 两端同步）；桌面扩展 60–142 只由
     `JvmVmVirtualizer` 生成、`harden.jvm.Vm` 执行。默认关闭（与 Android 一致，需 `--vm-auto` / `--vm-method` 或 DSL
     的 `vmAuto`/`vmMethods` 显式开启）；翻译前按 JVM 槽宽度做全方法栈深度模拟，任何不一致或越界都拒绝并保留原方法
     （fail-closed）；虚拟化方法内的字符串进入 `@vm/<n>` 常量池（解析时 `intern()`，保持 `==` 语义），不再出现在类
-    常量池/`@strings`。静态成员在运行时按需反射解析：`Class.forName` 触发声明类 `<clinit>`、非 public 成员
-    `setAccessible(true)`（JDK 强封装模块可能失败）、`InvocationTargetException` 解包透传原异常（含受检异常）。
+    常量池/`@strings`。**静态阅读边界**：解密后的调用方类里能看到 helper 方法及其访问的静态成员符号（`GETSTATIC`/
+    `INVOKESTATIC` 目标与描述符）以及合成桥类，但控制流、参数计算与常量仍在加密的 `@vm/<n>` 程序里；异常堆栈里
+    可能出现 `harden$vm$<tag>$<n>` helper 与 `<pkg>/HardenVmBridge<tag>` 帧。
     真实 26 dex debug APK 的加固耗时约 4–5 分钟（R8 release APK 单 dex 时快得多）。
 
 15. **`.aab` 输入仍直接拒绝**
@@ -135,9 +143,10 @@
 19. **桌面加固 v2 的边界（完整性校验可被同进程补丁绕过）**
     - **T3-desktop 是可选且白名单受限的**：默认关闭；覆盖白名单内的静态方法（int 补全 / long/float/double /
       静态字段 / `INVOKESTATIC`，见第 14 条），实例方法、`new`、数组、try-catch 等其余业务方法解密后仍是可读 JVM
-      字节码；T3 只替换方法体，不改名业务类、不做控制流混淆。反射调用在 JDK 强封装模块上的私有成员可能不可访问
-      （原代码本身也不该访问）；静态字段/方法每次调用比原生慢一个量级；`INVOKESTATIC` 目标若本身也被虚拟化则
-      走嵌套 VM 调用（正常工作，开销叠加）。
+      字节码；T3 只替换方法体，不改名业务类、不做控制流混淆。静态成员由生成的 `VmBridge` + 调用方类内直调 helper
+      执行（无反射；边际开销约 3 ns/次，与一条 VM 指令同量级），但虚拟化方法整体仍是解释执行（空循环约 23 ns/次
+      vs 原生 <1 ns/次）；解密后的调用方类会暴露 helper 访问的静态成员符号；`INVOKESTATIC` 目标若本身也被虚拟化则
+      走嵌套 VM 调用（正常工作，开销叠加）；堆栈里会多出合成 helper / 桥类帧。
     - **完整性校验是同进程自证**：`runtime-class-modified` 由 `SelfCheck` 读 jar 条目哈希比对；`T4` 的
       `native=` 哈希校验只解析清单文本、不验签（签名校验在 `SelfCheck`，enforce 构建会在解密前 halt(87)）。
       能改 `SelfCheck`/`T4` 字节码或替换 launcher 参数的分析者仍可绕过；它挡的是「只改一处」的低成本补丁。

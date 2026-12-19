@@ -257,7 +257,10 @@ class JvmVmExtendedOpsTest {
             private Caller() {}
 
             private static long privMul(long a, long b) {
-                return a * b;
+                // Array use keeps this private helper out of T3 so the generated Caller helper
+                // calls it directly without re-entering the VM (works without a container).
+                long[] r = new long[] { a * b };
+                return r[0];
             }
 
             public static int callHelper(int a, int b) {
@@ -545,29 +548,66 @@ class JvmVmExtendedOpsTest {
         val vm = JvmVmVirtualizer(
             table, explicit = emptySet(), auto = true, includePrefixes = listOf("demo."), maxMethods = 64,
         )
-        val transformed = HashMap<String, ClassNode>()
+        val transformed = HashMap<String, ByteArray>()
         for (rel in listOf("demo/State.class", "demo/Init.class", "demo/Helper.class", "demo/Caller.class")) {
-            val bytes = vm.transform(File(classes, rel).readBytes())
-            transformed[rel] = readNode(bytes)
+            transformed[rel] = vm.transform(File(classes, rel).readBytes())
         }
-        val stateStubs = stubbed(transformed.getValue("demo/State.class"))
+        val stateStubs = stubbed(readNode(transformed.getValue("demo/State.class")))
         assertTrue("State.bump must be virtualised", "bump" in stateStubs)
         assertTrue("State.setAll must be virtualised", "setAll" in stateStubs)
         assertTrue("State.snapshot must be virtualised", "snapshot" in stateStubs)
         assertTrue("State.labelIsInit must be virtualised", "labelIsInit" in stateStubs)
-        val callerStubs = stubbed(transformed.getValue("demo/Caller.class"))
+        val callerNode = readNode(transformed.getValue("demo/Caller.class"))
+        val callerStubs = stubbed(callerNode)
         assertEquals(
-            setOf("privMul", "callHelper", "callFlag", "callTag", "callMath", "callChecked", "callFail", "refs"),
+            setOf("callHelper", "callFlag", "callTag", "callMath", "callChecked", "callFail", "refs"),
             callerStubs,
         )
+        // Static member accesses become straight-line direct-call helpers on the caller class.
+        val callerHelpers = callerNode.methods.filter { it.name.startsWith("harden\$vm\$") }
+        assertTrue("expected generated static-member helpers on Caller", callerHelpers.isNotEmpty())
+        assertTrue(
+            "expected a direct INVOKESTATIC Helper.add helper",
+            callerHelpers.any { m ->
+                m.instructions.any {
+                    it is MethodInsnNode && it.opcode == Opcodes.INVOKESTATIC &&
+                        it.owner == "demo/Helper" && it.name == "add"
+                }
+            },
+        )
+        val bridges = vm.bridgeClasses()
+        assertTrue("expected a generated VmBridge for package demo", bridges.keys.any { it.startsWith("demo/HardenVmBridge") })
+        for ((name, bytes) in bridges) {
+            val node = readNode(bytes)
+            assertTrue("$name must implement VmBridge", node.interfaces.contains("harden/jvm/VmBridge"))
+            assertTrue("$name must expose INSTANCE", node.fields.any { it.name == "INSTANCE" })
+            assertTrue(
+                "$name must define call(int, Object)",
+                node.methods.any { it.name == "call" && it.desc == "(I[Ljava/lang/Object;I)Ljava/lang/Object;" },
+            )
+        }
         // Helper.fail / Helper.checked use string concatenation (invokedynamic) -> left untouched.
-        val helperStubs = stubbed(transformed.getValue("demo/Helper.class"))
+        val helperStubs = stubbed(readNode(transformed.getValue("demo/Helper.class")))
         assertTrue("add" in helperStubs && "mul" in helperStubs && "tag" in helperStubs)
         assertFalse("fail" in helperStubs)
         assertFalse("checked" in helperStubs)
-        assertTrue("Init.read must be virtualised", "read" in stubbed(transformed.getValue("demo/Init.class")))
+        assertTrue("Init.read must be virtualised", "read" in stubbed(readNode(transformed.getValue("demo/Init.class"))))
 
-        val loader = URLClassLoader(arrayOf(classes.toURI().toURL()))
+        // Write transformed classes + generated bridges. Helper stays original so its virtualised
+        // stubs are not entered without a container during this in-process test.
+        val runtimeDir = File(work, "classes-static-runtime")
+        runtimeDir.mkdirs()
+        for (rel in listOf("demo/State.class", "demo/Init.class", "demo/Caller.class")) {
+            File(runtimeDir, rel).apply { parentFile.mkdirs() }.writeBytes(transformed.getValue(rel))
+        }
+        File(runtimeDir, "demo/Helper.class").apply { parentFile.mkdirs() }
+            .writeBytes(File(classes, "demo/Helper.class").readBytes())
+        for ((name, bytes) in bridges) {
+            File(runtimeDir, "$name.class").apply { parentFile.mkdirs() }.writeBytes(bytes)
+        }
+
+        val originalLoader = URLClassLoader(arrayOf(classes.toURI().toURL()))
+        val loader = URLClassLoader(arrayOf(runtimeDir.toURI().toURL()))
         val prevTccl = Thread.currentThread().contextClassLoader
         Thread.currentThread().contextClassLoader = loader
         try {
@@ -582,13 +622,8 @@ class JvmVmExtendedOpsTest {
 
             // ③ PUTSTATIC/GETSTATIC across every primitive kind + String + DUP/DUP2 compound assign.
             val state = loader.loadClass("demo.State")
-            val setAll = state.getMethod(
-                "setAll",
-                Int::class.javaPrimitiveType, Long::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
-                Byte::class.javaPrimitiveType, Char::class.javaPrimitiveType, Short::class.javaPrimitiveType,
-                Float::class.javaPrimitiveType, Double::class.javaPrimitiveType, String::class.java,
-            )
-            setAll.invoke(null, 5, 10L, false, 1.toByte(), 'A', 2.toShort(), 1.5f, 2.5, "init")
+            // setAll(int,long,boolean,byte,char,short,float,double,String), slot-laid-out args.
+            run("demo/State#setAll", arrayOf<Any?>(5, 10L, null, 0, 1, 65, 2, 1.5f, 2.5, null, "init"))
             assertEquals(8, run("demo/State#bump", arrayOf(3)))
             assertEquals(8, state.getField("counter").getInt(null))
             assertEquals(17L, run("demo/State#bumpBig", arrayOf(7L)))
@@ -598,7 +633,7 @@ class JvmVmExtendedOpsTest {
             assertEquals(1, run("demo/State#labelIsInit"))
             assertEquals(8, run("demo/State#readCounter"))
 
-            setAll.invoke(null, -4, -9L, true, (-2).toByte(), 'z', 300.toShort(), -1.75f, -2.9, null)
+            run("demo/State#setAll", arrayOf<Any?>(-4, -9L, null, 1, -2, 122, 300, -1.75f, -2.9, null, null))
             assertEquals(-4, state.getField("counter").getInt(null))
             assertEquals(-9L, state.getField("big").getLong(null))
             assertEquals(true, state.getField("flag").getBoolean(null))
@@ -614,7 +649,8 @@ class JvmVmExtendedOpsTest {
             assertEquals(-595, run("demo/State#snapshot"))
 
             // ③ INVOKESTATIC: package-private / private / other class / JDK / wrappers / refs.
-            val caller = loader.loadClass("demo.Caller")
+            // Expected values come from the original classes (pure static helpers, no shared state).
+            val caller = originalLoader.loadClass("demo.Caller")
             val callHelper = caller.getMethod("callHelper", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
             for ((a, b) in listOf(6 to 3, -5 to 7, 0 to 0, 1000 to -2000)) {
                 assertEquals("callHelper($a,$b)", callHelper.invoke(null, a, b), run("demo/Caller#callHelper", arrayOf(a, b)))
@@ -657,6 +693,7 @@ class JvmVmExtendedOpsTest {
         } finally {
             Thread.currentThread().contextClassLoader = prevTccl
             loader.close()
+            originalLoader.close()
         }
     }
 
@@ -699,8 +736,13 @@ class JvmVmExtendedOpsTest {
         val container = ZipFile(output).use { z ->
             z.getInputStream(z.getEntry("harden/container.bin")).use { it.readBytes() }
         }
-        val vmCount = ContainerReader.parse(container).second.count { it.name.startsWith("@vm/") }
+        val containerNames = ContainerReader.parse(container).second.map { it.name }
+        val vmCount = containerNames.count { it.startsWith("@vm/") }
         assertEquals(result.vmPrograms, vmCount)
+        assertTrue(
+            "expected generated VmBridge class in container, got $containerNames",
+            containerNames.any { it.startsWith("demo/HardenVmBridge") },
+        )
 
         val plain = java("-cp", input.absolutePath, "demo.Main")
         assertEquals(plain.combined, 0, plain.exit)

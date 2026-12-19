@@ -260,8 +260,10 @@ harden jvm-image \
   int-like/long/float/double 与引用参数和返回、常量、局部变量、int 算术（含 `IDIV/IREM`、`I2B/I2C/I2S`）、
   long/float/double 算术/转换/比较、分支、`TABLESWITCH/LOOKUPSWITCH`、`GETSTATIC/PUTSTATIC`、`INVOKESTATIC`；
   含实例字段/方法、`new`、数组创建/访问、`CHECKCAST/INSTANCEOF`、try-catch、monitor、`invokedynamic` 的方法原样
-  保留为可读 JVM 字节码。T3 只替换方法体，不重命名类，也不做控制流混淆；静态成员调用走反射（类初始化、包装器
-  适配、原异常透传），字符串常量保持 intern 语义；每次调用有装箱 + 解释执行与反射开销，适合小工具方法而非热路径；
+  保留为可读 JVM 字节码。T3 只替换方法体，不重命名类，也不做控制流混淆；静态成员不走反射（每包生成 `VmBridge`
+  实现 + 调用方类内直调 helper，类初始化、访问控制、包装器适配、原异常透传按调用方字节码语义；实测静态调用边际
+  开销约 3 ns/次），字符串常量保持 intern 语义；虚拟化方法整体仍是解释执行（同构空循环约 23 ns/次 vs 原生 <1 ns/次），
+  每次调用有装箱与解释开销，适合小工具方法而非热路径；解密后的调用方类里会看到直调 helper 访问的静态成员符号；
 - 完整性校验（runtime 类/native 库哈希）与 `JNI_OnLoad` 导出隐藏属同进程自证，能同时改掉校验代码的分析者仍可绕过；
 - 非 Windows 平台（Linux/macOS）的原生探测/构建未在实机验证；`harden_t4` 需要在目标平台用 cargo 构建。
 

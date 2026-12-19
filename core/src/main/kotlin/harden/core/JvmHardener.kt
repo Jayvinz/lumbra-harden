@@ -278,6 +278,13 @@ object JvmHardener {
                             zip.closeEntry()
                         }
 
+                        // T3 generated bridges: one VmBridge implementation per package that
+                        // has static-member sites, stored as protected container classes.
+                        if (vmVirtualizer != null) {
+                            for ((bridgeName, bridgeBytes) in vmVirtualizer.bridgeClasses()) {
+                                writer.putClass(bridgeName, bridgeBytes)
+                            }
+                        }
                         vmTable.entries().forEachIndexed { i, bytes ->
                             writer.put(
                                 ContainerFormat.VM_PREFIX + i,

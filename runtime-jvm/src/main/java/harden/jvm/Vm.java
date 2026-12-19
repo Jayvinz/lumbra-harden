@@ -3,11 +3,7 @@ package harden.jvm;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 
@@ -21,8 +17,10 @@ import java.security.GeneralSecurityException;
  *
  * <p>Supported semantics: int arithmetic incl. IDIV/IREM and narrowing conversions, long / float /
  * double arithmetic, conversions and comparisons, simple branches, TABLESWITCH / LOOKUPSWITCH
- * (lowered by the translator), static field get/put and static method calls via reflection (with
- * class initialization, exact wrapper adaptation and original-exception propagation).
+ * (lowered by the translator), static field get/put and static method calls, returns. Static
+ * member accesses go through a hardener-generated {@link VmBridge} whose helper methods contain
+ * the original direct JVM instructions, so access control, class initialisation, wrapper
+ * adaptation and exception propagation follow the JVM rules without per-call reflection.
  *
  * <p>The program is decrypted on demand through {@link Container#open} (HKDF + AES-256-GCM inside
  * the T4 native core) and cached as a parsed program. Scope stays fail-closed: anything the
@@ -152,13 +150,15 @@ public final class Vm {
         final int regCount;
         final String[] pool;
         final int[] code; // 4 ints per instruction
-        final Object[] refs; // lazily resolved Field/Method per pool entry
+        final Object[] refs; // lazily resolved VmBridge per pool entry
+        final int[] refSites; // site index per pool entry (valid once refs[i] is set)
 
         Program(int regCount, String[] pool, int[] code) {
             this.regCount = regCount;
             this.pool = pool;
             this.code = code;
             this.refs = new Object[pool.length];
+            this.refSites = new int[pool.length];
         }
     }
 
@@ -653,51 +653,20 @@ public final class Vm {
                     pc = a;
                     break;
                 case OP_GETSTATIC: {
-                    Field f = (Field) resolveRef(program, b);
-                    Object v;
-                    try {
-                        v = f.get(null);
-                    } catch (IllegalAccessException e) {
-                        throw new IllegalStateException("harden vm: cannot read " + f, e);
-                    }
-                    regs[a] = fromReflection(v, f.getType());
+                    VmBridge bridge = resolveRef(program, b);
+                    regs[a] = bridge.call(program.refSites[b], regs, a);
                     pc++;
                     break;
                 }
                 case OP_PUTSTATIC: {
-                    Field f = (Field) resolveRef(program, b);
-                    Object v = toReflection(regs[a], f.getType());
-                    try {
-                        f.set(null, v);
-                    } catch (IllegalAccessException e) {
-                        throw new IllegalStateException("harden vm: cannot write " + f, e);
-                    }
+                    VmBridge bridge = resolveRef(program, b);
+                    bridge.call(program.refSites[b], regs, a);
                     pc++;
                     break;
                 }
                 case OP_INVOKESTATIC: {
-                    Method m = (Method) resolveRef(program, b);
-                    Class<?>[] pt = m.getParameterTypes();
-                    Object[] callArgs = new Object[pt.length];
-                    int off = 0;
-                    for (int i = 0; i < pt.length; i++) {
-                        Class<?> t = pt[i];
-                        callArgs[i] = toReflection(regs[a + off], t);
-                        off += (t == long.class || t == double.class) ? 2 : 1;
-                    }
-                    Object result;
-                    try {
-                        result = m.invoke(null, callArgs);
-                    } catch (InvocationTargetException e) {
-                        Throwable cause = e.getCause() != null ? e.getCause() : e;
-                        throw Vm.<RuntimeException>sneakyThrow(cause);
-                    } catch (IllegalAccessException e) {
-                        throw new IllegalStateException("harden vm: cannot invoke " + m, e);
-                    }
-                    Class<?> rt = m.getReturnType();
-                    if (rt != void.class) {
-                        regs[a] = fromReflection(result, rt);
-                    }
+                    VmBridge bridge = resolveRef(program, b);
+                    regs[a] = bridge.call(program.refSites[b], regs, a);
                     pc++;
                     break;
                 }
@@ -709,36 +678,58 @@ public final class Vm {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Static member resolution (static fields / static method calls)
+    // Static member sites (hardener-generated VmBridge)
     // ---------------------------------------------------------------------------------------
 
-    private static Object resolveRef(Program p, int idx) {
+    /**
+     * Resolves a pool entry describing a generated bridge site (kind B, bridge internal name,
+     * site index) to a cached {@link VmBridge}. The bridge class and its {@code INSTANCE} field
+     * are resolved once per pool entry; per-call dispatch is a plain interface call into
+     * generated direct-call helpers that read VM registers in place (no argument array copy).
+     */
+    private static VmBridge resolveRef(Program p, int idx) {
         Object cached = p.refs[idx];
         if (cached != null) {
-            return cached;
+            return (VmBridge) cached;
         }
         String s = p.pool[idx];
         if (s.length() < 5 || s.charAt(0) != '\u0001') {
             throw new IllegalStateException("harden vm: bad member reference");
         }
         String[] parts = s.split("\u0001", -1);
-        if (parts.length != 5) {
+        if (parts.length != 4 || !"B".equals(parts[1])) {
             throw new IllegalStateException("harden vm: bad member reference");
         }
-        String kind = parts[1];
-        String owner = parts[2];
-        String name = parts[3];
-        String desc = parts[4];
-        Object resolved;
-        if ("F".equals(kind)) {
-            resolved = resolveField(owner, name);
-        } else if ("M".equals(kind)) {
-            resolved = resolveMethod(owner, name, desc);
-        } else {
-            throw new IllegalStateException("harden vm: bad member reference kind");
+        int siteId;
+        try {
+            siteId = Integer.parseInt(parts[3]);
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("harden vm: bad member reference");
         }
-        p.refs[idx] = resolved;
-        return resolved;
+        VmBridge bridge = bridgeFor(parts[2]);
+        p.refs[idx] = bridge;
+        p.refSites[idx] = siteId;
+        return bridge;
+    }
+
+    private static VmBridge bridgeFor(String internalName) {
+        Class<?> cls;
+        try {
+            cls = loadClass(internalName);
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException("harden vm: bridge class " + internalName + " is not available", e);
+        }
+        Object instance;
+        try {
+            Field field = cls.getField("INSTANCE");
+            instance = field.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("harden vm: bad bridge class " + internalName, e);
+        }
+        if (!(instance instanceof VmBridge)) {
+            throw new IllegalStateException("harden vm: bridge class " + internalName + " does not implement VmBridge");
+        }
+        return (VmBridge) instance;
     }
 
     private static Class<?> loadClass(String internalName) throws ClassNotFoundException {
@@ -754,148 +745,6 @@ public final class Vm {
             }
             throw e;
         }
-    }
-
-    private static Field resolveField(String owner, String name) {
-        Class<?> cls;
-        try {
-            cls = loadClass(owner);
-        } catch (ClassNotFoundException e) {
-            throw new NoClassDefFoundError(owner.replace('/', '.'));
-        }
-        Field f = findField(cls, name);
-        if (f == null) {
-            throw new NoSuchFieldError(owner.replace('/', '.') + "." + name);
-        }
-        ensureInitialized(f.getDeclaringClass());
-        makeAccessible(f);
-        return f;
-    }
-
-    private static Field findField(Class<?> cls, String name) {
-        try {
-            return cls.getDeclaredField(name);
-        } catch (NoSuchFieldException ignored) {
-            // search interfaces, then superclass (JVMS 5.4.3.2)
-        }
-        for (Class<?> itf : cls.getInterfaces()) {
-            Field f = findField(itf, name);
-            if (f != null) {
-                return f;
-            }
-        }
-        Class<?> sup = cls.getSuperclass();
-        return sup == null ? null : findField(sup, name);
-    }
-
-    private static Method resolveMethod(String owner, String name, String desc) {
-        Class<?> cls;
-        try {
-            cls = loadClass(owner);
-        } catch (ClassNotFoundException e) {
-            throw new NoClassDefFoundError(owner.replace('/', '.'));
-        }
-        Method m = findStaticMethod(cls, name, desc);
-        if (m == null) {
-            throw new NoSuchMethodError(owner.replace('/', '.') + "." + name + desc);
-        }
-        ensureInitialized(m.getDeclaringClass());
-        makeAccessible(m);
-        return m;
-    }
-
-    private static Method findStaticMethod(Class<?> cls, String name, String desc) {
-        for (Method m : cls.getDeclaredMethods()) {
-            if (Modifier.isStatic(m.getModifiers())
-                    && m.getName().equals(name)
-                    && methodDescriptor(m).equals(desc)) {
-                return m;
-            }
-        }
-        Class<?> sup = cls.getSuperclass();
-        if (sup != null) {
-            Method m = findStaticMethod(sup, name, desc);
-            if (m != null) {
-                return m;
-            }
-        }
-        for (Class<?> itf : cls.getInterfaces()) {
-            Method m = findStaticMethod(itf, name, desc);
-            if (m != null) {
-                return m;
-            }
-        }
-        return null;
-    }
-
-    private static String methodDescriptor(Method m) {
-        StringBuilder sb = new StringBuilder("(");
-        for (Class<?> p : m.getParameterTypes()) {
-            sb.append(typeDescriptor(p));
-        }
-        sb.append(')').append(typeDescriptor(m.getReturnType()));
-        return sb.toString();
-    }
-
-    private static String typeDescriptor(Class<?> c) {
-        if (c == void.class) return "V";
-        if (c == boolean.class) return "Z";
-        if (c == byte.class) return "B";
-        if (c == char.class) return "C";
-        if (c == short.class) return "S";
-        if (c == int.class) return "I";
-        if (c == long.class) return "J";
-        if (c == float.class) return "F";
-        if (c == double.class) return "D";
-        if (c.isArray()) return c.getName().replace('.', '/');
-        return "L" + c.getName().replace('.', '/') + ";";
-    }
-
-    private static void ensureInitialized(Class<?> declaring) {
-        try {
-            Class.forName(declaring.getName(), true, declaring.getClassLoader());
-        } catch (ClassNotFoundException e) {
-            throw new NoClassDefFoundError(declaring.getName());
-        }
-    }
-
-    private static void makeAccessible(AccessibleObject member) {
-        try {
-            if (!member.canAccess(null)) {
-                member.setAccessible(true);
-            }
-        } catch (RuntimeException ignored) {
-            // e.g. module encapsulation for JDK internals; let the actual access fail naturally.
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // Value adaptation between VM registers (int-like = Integer) and reflection types
-    // ---------------------------------------------------------------------------------------
-
-    private static Object fromReflection(Object v, Class<?> type) {
-        if (type == boolean.class || type == byte.class || type == short.class
-                || type == char.class || type == int.class) {
-            return Integer.valueOf(intOf(v));
-        }
-        return v;
-    }
-
-    private static Object toReflection(Object v, Class<?> type) {
-        if (type == boolean.class) return Boolean.valueOf(intOf(v) != 0);
-        if (type == byte.class) return Byte.valueOf((byte) intOf(v));
-        if (type == short.class) return Short.valueOf((short) intOf(v));
-        if (type == char.class) return Character.valueOf((char) intOf(v));
-        if (type == int.class) return Integer.valueOf(intOf(v));
-        if (type == long.class) return Long.valueOf(longOf(v));
-        if (type == float.class) return Float.valueOf(floatOf(v));
-        if (type == double.class) return Double.valueOf(doubleOf(v));
-        return v;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T extends Throwable> RuntimeException sneakyThrow(Throwable t) throws T {
-        throw (T) t;
     }
 
     // ---------------------------------------------------------------------------------------
