@@ -58,6 +58,8 @@ internal object HardenSupport {
         sb.append("  \"protectedClasses\": ${r.harden.protectedClasses},\n")
         sb.append("  \"encryptedStrings\": ${r.harden.encryptedStrings},\n")
         sb.append("  \"skippedStrings\": ${r.harden.skippedStrings},\n")
+        sb.append("  \"virtualizedMethods\": ${r.harden.virtualizedMethods},\n")
+        sb.append("  \"vmPrograms\": ${r.harden.vmPrograms},\n")
         sb.append("  \"enforce\": ${config.enforce},\n")
         sb.append("  \"runtimeObfuscatedClasses\": ${r.harden.runtimeObfuscatedClasses},\n")
         sb.append("  \"shellTrapClasses\": ${r.harden.shellTrapClasses},\n")

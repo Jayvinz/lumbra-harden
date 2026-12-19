@@ -5,7 +5,7 @@
 不带参数或 `--help` 打印总览。
 
 ```
-harden jvm       单 jar 加固（T1 容器 + T2 字符串 + 运行时 + 签名清单）
+harden jvm       单 jar 加固（T1 容器 + T2 字符串 + 可选 T3 小 VM + 运行时 + 签名清单）
 harden jvm-image jpackage / Compose Desktop 应用镜像加固（多 jar 合一容器 + launcher 参数）
 harden android   APK 加固（payload 容器 + bootstrap dex + libharden.so + 可选签名 / splits）
 harden retrace   用映射文件给 Java 堆栈帧标注来源 jar
@@ -28,6 +28,8 @@ harden retrace   用映射文件给 Java 堆栈帧标注来源 jar
 ```
 harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob>...]
            [--exclude <glob>[,<glob>...]] [--no-strings]
+           [--vm-auto] [--vm-method <class#method> ...] [--vm-include <prefix>[,<prefix>...]]
+           [--vm-max <n>] [--no-vm]
            [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
            [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
            [--mapping-out <file>]
@@ -37,7 +39,13 @@ harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob
   每构建 `KeyMaterial`、`harden/manifest.txt/.sig`（Ed25519 签名；覆盖容器哈希、每个 runtime 类哈希、native 库哈希与
   水印）；`--include` 必填，`--output` 必须不同于 `--input`。
 - `--no-strings`：关闭 T2 字符串加密（默认开）。
-- `--no-runtime-obfuscation`：关闭 B1-desktop（默认开：13 个非契约 runtime 类改短名 + 剥 debug）。
+- T3-desktop（可选，默认关，与 Android 同一组开关）：`--vm-auto` 自动挑选白名单内的极小静态方法（int/String
+  参数与返回、常量、局部变量、int 算术、简单分支/循环；拒绝字段/对象/invoke/异常/switch/long/float/double/数组），
+  受 `--vm-include`（类名前缀）与 `--vm-max`（默认 15，0 关闭）限制；`--vm-method <class#method>` 可重复，显式指定
+  方法（类名可用点或斜杠）；`--no-vm` 整体关闭 T3。被选中的方法体编译为 `LMBV` 程序存容器加密条目 `@vm/<n>`，
+  原方法替换为 `harden.jvm.Vm.invoke` stub；T3 在 T2 之前执行，虚拟化方法里的字符串进入 VM 常量池。
+- `--no-runtime-obfuscation`：关闭 B1-desktop（默认开：13 个非契约 runtime 类改短名 + 剥 debug；契约
+  `BootClassLoader`/`KeyMaterial`/`T4`/`StringVault`/`Vm` 保留）。
 - `--no-shell-traps`：关闭 A5-desktop 陷阱（默认开：26 个陷阱类 + `ProprietaryNotice` + 水印）；
   `--copyright-holder <name>` 覆盖声明里的版权持有人（默认 `Lumbra`）。
 - 启动加固后的 jar 必须带 `-Djava.system.class.loader=harden.jvm.BootClassLoader`；正式包还应带
@@ -47,15 +55,17 @@ harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob
   macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` 或 `~/.local/share`）；不传默认 `~/.harden/harden-events.log`。
 - `--mapping-out`：写「受保护类 → 来源 jar 名」映射，供 `harden retrace` 使用。
 
-输出字段：`protected classes`、`encrypted strings`（含因超长跳过的条数）、`container entries`、
-`runtime obfuscation`（改名类数或 `(off)`）、`shell traps`（类/方法/字节数）、`shell trap notice`（水印与 holder，
-关闭陷阱时无）、`enforcement`、`output`。
+输出字段：`protected classes`、`encrypted strings`（含因超长跳过的条数）、`vm methods`（虚拟化方法数/程序数，
+关闭 T3 时为 `0 (programs 0)`）、`container entries`、`runtime obfuscation`（改名类数或 `(off)`）、`shell traps`
+（类/方法/字节数）、`shell trap notice`（水印与 holder，关闭陷阱时无）、`enforcement`、`output`。
 
 ## `harden jvm-image`
 
 ```
 harden jvm-image --image <app-image-dir> --include <glob>[,<glob>...]
            [--source-image <raw-image-dir>] [--exclude <glob>[,<glob>...]] [--no-strings]
+           [--vm-auto] [--vm-method <class#method> ...] [--vm-include <prefix>[,<prefix>...]]
+           [--vm-max <n>] [--no-vm]
            [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
            [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
            [--mapping-out <file>] [--build-info-out <file>]
@@ -63,13 +73,14 @@ harden jvm-image --image <app-image-dir> --include <glob>[,<glob>...]
 
 - `<app-image-dir>` 是 jpackage/Compose Desktop 镜像根目录（其下有 `app/` 与 `<Name>.cfg`）。
 - 读 cfg 的 `app.mainclass` 定位 host jar，扫描 `app/` 全部 jar；所有命中类汇入 host jar 的同一个容器；
-  没有命中类的 jar 不重写。B1/A5 选项与 `harden jvm` 相同（默认都开）。
+  没有命中类的 jar 不重写。B1/A5 选项与 `harden jvm` 相同（默认都开）；T3 选项（`--vm-auto` / `--vm-method` /
+  `--vm-include` / `--vm-max` / `--no-vm`）同样适用于全部命中类，`@vm/<n>` 程序汇入 host jar 的同一个容器。
 - 往 cfg 的 `[JavaOptions]` 追加 `java-options=-Djava.system.class.loader=harden.jvm.BootClassLoader` 与
   `java-options=-XX:+DisableAttachMechanism`（已存在则不重复）。
 - `--source-image`：先清空 `--image` 再从原始镜像重建，保证从**未加固副本**开始（推荐固定使用此模式，避免二次加固）。
-- `--mapping-out` 写映射；`--build-info-out` 写发布元数据 JSON（jar/类/字符串数、`runtimeObfuscatedClasses`、
-  `shellTrapClasses`、`shellTrapWatermark`、enforce、reportUrl、是否配置 secret、事件日志路径、manifest sha256、
-  追加的 options；**不含任何密钥**），两者都应归档在随包产物之外。
+- `--mapping-out` 写映射；`--build-info-out` 写发布元数据 JSON（jar/类/字符串数、`virtualizedMethods`、`vmPrograms`、
+  `runtimeObfuscatedClasses`、`shellTrapClasses`、`shellTrapWatermark`、enforce、reportUrl、是否配置 secret、事件日志路径、
+  manifest sha256、追加的 options；**不含任何密钥**），两者都应归档在随包产物之外。
 - jlink 镜像必须包含 `java.management` 模块（`SelfCheck` 读取 JVM 参数），否则运行时报 `management-api-unavailable`。
 
 ## `harden android`

@@ -21,6 +21,8 @@ private const val USAGE = """lumbra harden — in-house hardening toolkit (deskt
 Usage:
   harden jvm --input <app.jar> --output <app-hardened.jar> --include <glob>[,<glob>...]
              [--exclude <glob>[,<glob>...]] [--no-strings]
+             [--vm-auto] [--vm-method <class#method> ...] [--vm-include <prefix>[,<prefix>...]]
+             [--vm-max <n>] [--no-vm]
              [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
              [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
              [--mapping-out <file>]
@@ -42,9 +44,16 @@ Usage:
     runtime classes, e.g. harden.jvm.SelfCheck), a ProprietaryNotice class (truthful copyright +
     no-reverse-engineering statement, holder from --copyright-holder, default "Lumbra") and a
     per-build watermark LUMBRA-WM-<16 hex> repeated in every trap class.
+    T3 (opt-in): --vm-auto selects eligible tiny static methods (int/String params and return,
+    constants, locals, int arithmetic, simple branches; no fields/objects/invokes/exceptions/
+    switches) within --vm-max (default 15), filtered by --vm-include, or list explicit methods
+    with --vm-method class#method; their bytecode is compiled to LMBV programs stored encrypted
+    as @vm/<n> in the container and run by harden.jvm.Vm (--no-vm disables T3).
 
   harden jvm-image --image <app-image-dir> --include <glob>[,<glob>...]
              [--source-image <raw-image-dir>] [--exclude <glob>[,<glob>...]] [--no-strings]
+             [--vm-auto] [--vm-method <class#method> ...] [--vm-include <prefix>[,<prefix>...]]
+             [--vm-max <n>] [--no-vm]
              [--enforce] [--report-url <url>] [--report-secret <secret>] [--event-log <path>]
              [--no-shell-traps] [--copyright-holder <name>] [--no-runtime-obfuscation]
              [--mapping-out <file>] [--build-info-out <file>]
@@ -192,6 +201,14 @@ private fun runJvm(opts: Map<String, String>, flags: Set<String>) {
         obfuscateRuntime = "no-runtime-obfuscation" !in flags,
         shellTraps = "no-shell-traps" !in flags,
         copyrightHolder = opts["copyright-holder"] ?: ShellTraps.DEFAULT_HOLDER,
+        vmAuto = "vm-auto" in flags && "no-vm" !in flags,
+        vmMethods = if ("no-vm" !in flags) {
+            opts["vm-method"]?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+        } else {
+            emptyList()
+        },
+        vmInclude = parsePatterns(opts["vm-include"]),
+        vmMax = opts["vm-max"]?.toIntOrNull() ?: 15,
     )
     val r = JvmHardener.harden(input, output, config)
     opts["mapping-out"]?.let { path ->
@@ -200,6 +217,7 @@ private fun runJvm(opts: Map<String, String>, flags: Set<String>) {
     println("harden jvm: ok")
     println("  protected classes : ${r.protectedClasses}")
     println("  encrypted strings : ${r.encryptedStrings} (skipped ${r.skippedStrings} over-long literals)")
+    println("  vm methods        : ${r.virtualizedMethods} (programs ${r.vmPrograms})")
     println("  container entries : ${r.containerBytes}")
     println("  runtime obfuscation: ${if (r.runtimeObfuscatedClasses > 0) "${r.runtimeObfuscatedClasses} classes renamed" else "(off)"}")
     println("  shell traps       : ${r.shellTrapClasses} classes / ${r.shellTrapMethods} methods / ${r.shellTrapBytes} class bytes")
@@ -240,6 +258,8 @@ private fun writeBuildInfo(file: File, r: JvmImageHardenResult, config: JvmImage
     sb.append("  \"protectedClasses\": ${r.harden.protectedClasses},\n")
     sb.append("  \"encryptedStrings\": ${r.harden.encryptedStrings},\n")
     sb.append("  \"skippedStrings\": ${r.harden.skippedStrings},\n")
+    sb.append("  \"virtualizedMethods\": ${r.harden.virtualizedMethods},\n")
+    sb.append("  \"vmPrograms\": ${r.harden.vmPrograms},\n")
     sb.append("  \"enforce\": ${config.enforce},\n")
     sb.append("  \"runtimeObfuscatedClasses\": ${r.harden.runtimeObfuscatedClasses},\n")
     sb.append("  \"shellTrapClasses\": ${r.harden.shellTrapClasses},\n")
@@ -284,6 +304,14 @@ private fun runJvmImage(opts: Map<String, String>, flags: Set<String>) {
         obfuscateRuntime = "no-runtime-obfuscation" !in flags,
         shellTraps = "no-shell-traps" !in flags,
         copyrightHolder = opts["copyright-holder"] ?: ShellTraps.DEFAULT_HOLDER,
+        vmAuto = "vm-auto" in flags && "no-vm" !in flags,
+        vmMethods = if ("no-vm" !in flags) {
+            opts["vm-method"]?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+        } else {
+            emptyList()
+        },
+        vmInclude = parsePatterns(opts["vm-include"]),
+        vmMax = opts["vm-max"]?.toIntOrNull() ?: 15,
     )
     val r = AppImageHardener.harden(imageDir, config, sourceImageDir = sourceDir)
     opts["mapping-out"]?.let { path ->
@@ -302,6 +330,7 @@ private fun runJvmImage(opts: Map<String, String>, flags: Set<String>) {
     }
     println("  protected classes : ${r.harden.protectedClasses}")
     println("  encrypted strings : ${r.harden.encryptedStrings} (skipped ${r.harden.skippedStrings} over-long literals)")
+    println("  vm methods        : ${r.harden.virtualizedMethods} (programs ${r.harden.vmPrograms})")
     println("  runtime obfuscation: ${if (r.harden.runtimeObfuscatedClasses > 0) "${r.harden.runtimeObfuscatedClasses} classes renamed" else "(off)"}")
     println("  shell traps       : ${r.harden.shellTrapClasses} classes / ${r.harden.shellTrapMethods} methods / ${r.harden.shellTrapBytes} class bytes")
     if (r.harden.shellTrapWatermark.isNotEmpty()) {

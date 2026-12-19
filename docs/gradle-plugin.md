@@ -98,6 +98,10 @@ harden {
 | `obfuscateRuntime` | `Property<Boolean>` | `true` | B1-desktop：非契约 runtime 类改名 + 剥 debug |
 | `shellTraps` | `Property<Boolean>` | `true` | A5-desktop：26 个陷阱类 + `ProprietaryNotice` + 水印 |
 | `copyrightHolder` | `Property<String>` | `Lumbra` | 桌面声明类的版权持有人 |
+| `vmAuto` | `Property<Boolean>` | `false` | T3-desktop 自动挑选白名单内的极小静态方法 |
+| `vmMethods` | `ListProperty<String>` | `[]` | T3-desktop 显式方法 `class#method`（与 Android 同格式） |
+| `vmInclude` | `ListProperty<String>` | `[]` | T3-desktop 自动挑选的类名前缀（空 = 全部受保护类） |
+| `vmMax` | `Property<Int>` | `15` | T3-desktop 虚拟化方法上限（0 关闭） |
 | `mappingOut` | `RegularFileProperty` | — | 写 `harden-mapping.txt` |
 | `dependsOn` | `ListProperty<String>` | `[]` | 追加任务依赖（用 provider 绑定输入时通常不必设） |
 
@@ -113,6 +117,7 @@ harden {
 | `eventLog` | `Property<String>` | 运行时默认 | 建议写 `<AppName>/harden-events.log`（相对平台 app-data 根） |
 | `obfuscateRuntime` / `shellTraps` | `Property<Boolean>` | `true` / `true` | 同 `jvm`（B1-desktop / A5-desktop） |
 | `copyrightHolder` | `Property<String>` | `Lumbra` | 同 `jvm` |
+| `vmAuto` / `vmMethods` / `vmInclude` / `vmMax` | 同 `jvm` | `false` / `[]` / `[]` / `15` | T3-desktop（跨 `app/` 全部命中类，`@vm/<n>` 汇入同一容器） |
 | `mappingOut` | `RegularFileProperty` | — | 映射文件归档（随包产物之外） |
 | `buildInfoOut` | `RegularFileProperty` | — | 发布元数据 JSON 归档（不含密钥） |
 | `dependsOn` | `ListProperty<String>` | `[]` | 例如暂存任务名 |
@@ -181,6 +186,8 @@ harden {
         excludes.set(listOf("com.example.app.internal.keep.**"))
         encryptStrings.set(true)
         enforce.set(false)
+        vmAuto.set(true)                  // T3-desktop（可选，默认关）
+        vmMax.set(15)
         mappingOut.set(layout.buildDirectory.file("harden/harden-mapping.txt"))
     }
 }

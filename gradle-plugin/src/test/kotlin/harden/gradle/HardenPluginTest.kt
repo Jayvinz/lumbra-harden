@@ -46,6 +46,10 @@ class HardenPluginTest {
         val input = File(project.projectDir, "app.jar").apply { writeText("placeholder") }
         ext.jvm.inputJar.set(input)
         ext.jvm.includes.add("com.example.app.**")
+        ext.jvm.vmAuto.set(true)
+        ext.jvm.vmMax.set(4)
+        ext.jvm.vmMethods.add("com.example.app.Secret#calc")
+        ext.jvm.vmInclude.add("com.example.app.")
         ext.reportUrl.set("https://example.invalid/events")
         ext.android.inputApk.set(File(project.projectDir, "app.apk"))
         ext.android.splitApks.from(File(project.projectDir, "split-x86_64.apk"))
@@ -53,6 +57,10 @@ class HardenPluginTest {
         val jvm = project.tasks.getByName("hardenJvm") as HardenJvmTask
         assertEquals(input, jvm.inputJar.get().asFile)
         assertEquals(listOf("com.example.app.**"), jvm.includes.get())
+        assertEquals(true, jvm.vmAuto.get())
+        assertEquals(4, jvm.vmMax.get())
+        assertEquals(listOf("com.example.app.Secret#calc"), jvm.vmMethods.get())
+        assertEquals(listOf("com.example.app."), jvm.vmInclude.get())
         assertEquals("https://example.invalid/events", jvm.reportUrl.orNull)
         assertTrue(jvm.outputJar.get().asFile.path.replace('\\', '/').endsWith("harden/${project.name}-hardened.jar"))
 

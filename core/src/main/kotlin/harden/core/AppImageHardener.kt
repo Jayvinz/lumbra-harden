@@ -40,6 +40,11 @@ data class JvmImageHardenConfig(
     /** A5-desktop: decoy classes + ProprietaryNotice + per-build watermark in the host jar. */
     val shellTraps: Boolean = true,
     val copyrightHolder: String = ShellTraps.DEFAULT_HOLDER,
+    /** T3-desktop: auto-select eligible tiny static methods across every hardened jar. */
+    val vmAuto: Boolean = false,
+    val vmMethods: List<String> = emptyList(),
+    val vmInclude: List<String> = emptyList(),
+    val vmMax: Int = 15,
 )
 
 data class JvmImageHardenResult(
@@ -106,6 +111,10 @@ object AppImageHardener {
                     obfuscateRuntime = config.obfuscateRuntime,
                     shellTraps = config.shellTraps,
                     copyrightHolder = config.copyrightHolder,
+                    vmAuto = config.vmAuto,
+                    vmMethods = config.vmMethods,
+                    vmInclude = config.vmInclude,
+                    vmMax = config.vmMax,
                 ),
             )
         } catch (t: Throwable) {

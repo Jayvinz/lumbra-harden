@@ -66,6 +66,15 @@ open class JvmHardenSpec @Inject constructor(objects: ObjectFactory) {
     val copyrightHolder: Property<String> =
         objects.property(String::class.java).convention(ShellTraps.DEFAULT_HOLDER)
 
+    /** T3-desktop: auto-select eligible tiny static methods (default false, opt-in like Android). */
+    val vmAuto: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    /** T3-desktop explicit methods (`class#method`), same format as Android. */
+    val vmMethods: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    /** T3-desktop auto-selection class prefixes (empty = every protected class outside `harden.**`). */
+    val vmInclude: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    /** T3-desktop maximum number of virtualised methods (0 disables T3). */
+    val vmMax: Property<Int> = objects.property(Int::class.java).convention(15)
+
     /** Optional `harden-mapping.txt` output (class -> source jar; useful for `hardenRetrace`). */
     val mappingOut: RegularFileProperty = objects.fileProperty()
 
@@ -95,6 +104,11 @@ open class JvmImageHardenSpec @Inject constructor(objects: ObjectFactory) {
     val shellTraps: Property<Boolean> = objects.property(Boolean::class.java).convention(true)
     val copyrightHolder: Property<String> =
         objects.property(String::class.java).convention(ShellTraps.DEFAULT_HOLDER)
+    /** T3-desktop: auto-select eligible tiny static methods across every hardened jar. */
+    val vmAuto: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
+    val vmMethods: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val vmInclude: ListProperty<String> = objects.listProperty(String::class.java).convention(emptyList())
+    val vmMax: Property<Int> = objects.property(Int::class.java).convention(15)
     val mappingOut: RegularFileProperty = objects.fileProperty()
 
     /** Optional release metadata JSON (jar / class / string counts, options; never contains secrets). */

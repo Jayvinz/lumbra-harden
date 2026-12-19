@@ -175,11 +175,11 @@ class JvmDesktopHardeningTest {
         assertTrue(result.shellTrapWatermark.startsWith(ShellTraps.WATERMARK_PREFIX))
         assertEquals(ShellTraps.WATERMARK_PREFIX.length + 16, result.shellTrapWatermark.length)
 
-        // Manifest covers every runtime class (16 runtime + generated KeyMaterial) and the native lib.
-        assertEquals(17, runtimeLines.size)
+        // Manifest covers every runtime class (16 runtime + generated KeyMaterial + Vm/Vm$Program) and the native lib.
+        assertEquals(19, runtimeLines.size)
         assertEquals(1, nativeLines.size)
         val runtimeNames = runtimeLines.map { it.name }.toSet()
-        for (contract in listOf("BootClassLoader", "KeyMaterial", "T4", "StringVault")) {
+        for (contract in listOf("BootClassLoader", "KeyMaterial", "T4", "StringVault", "Vm", "Vm\$Program")) {
             assertTrue("contract runtime class missing from manifest: $contract", runtimeNames.contains("harden/jvm/$contract.class"))
         }
         for (old in listOf("SelfCheck", "Container", "Enforcer", "EventReporter", "NativeProbe", "JnaProbe", "AesGcm", "Hkdf")) {
@@ -199,7 +199,7 @@ class JvmDesktopHardeningTest {
         // Runtime classes lost their debug info (no SourceFile / line number tables).
         for (line in runtimeLines) {
             val bytes = entries.getValue(line.name)
-            for (src in listOf("SelfCheck.java", "Container.java", "Enforcer.java", "EventReporter.java", "NativeProbe.java", "JnaProbe.java", "T4.java", "StringVault.java", "BootClassLoader.java", "AesGcm.java", "Hkdf.java")) {
+            for (src in listOf("SelfCheck.java", "Container.java", "Enforcer.java", "EventReporter.java", "NativeProbe.java", "JnaProbe.java", "T4.java", "StringVault.java", "BootClassLoader.java", "AesGcm.java", "Hkdf.java", "Vm.java")) {
                 assertFalse("debug info leaked from ${line.name}: $src", contains(bytes, src))
             }
         }
@@ -299,12 +299,12 @@ class JvmDesktopHardeningTest {
         assertEquals(0, result.shellTrapClasses)
         assertEquals("", result.shellTrapWatermark)
         val entries = entries(output)
-        for (name in listOf("SelfCheck", "Container", "Enforcer", "EventReporter", "NativeProbe", "JnaProbe", "AesGcm", "Hkdf")) {
+        for (name in listOf("SelfCheck", "Container", "Enforcer", "EventReporter", "NativeProbe", "JnaProbe", "AesGcm", "Hkdf", "Vm", "Vm\$Program")) {
             assertTrue("expected original runtime class harden/jvm/$name.class", entries.containsKey("harden/jvm/$name.class"))
         }
         assertFalse(entries.containsKey("harden/jvm/ProprietaryNotice.class"))
         val runtimeLines = manifestLines(entries).filter { it.kind == "runtime" }
-        assertEquals(17, runtimeLines.size)
+        assertEquals(19, runtimeLines.size)
         val r = runHardened(output)
         assertEquals(r.combined, 0, r.exit)
         assertTrue(r.stdout.contains("main:hidden-secret"))

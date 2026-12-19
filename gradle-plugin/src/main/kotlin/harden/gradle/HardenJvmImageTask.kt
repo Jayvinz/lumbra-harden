@@ -64,6 +64,18 @@ abstract class HardenJvmImageTask : DefaultTask() {
     @get:Input
     abstract val copyrightHolder: Property<String>
 
+    @get:Input
+    abstract val vmAuto: Property<Boolean>
+
+    @get:Input
+    abstract val vmMethods: ListProperty<String>
+
+    @get:Input
+    abstract val vmInclude: ListProperty<String>
+
+    @get:Input
+    abstract val vmMax: Property<Int>
+
     @get:Optional
     @get:OutputFile
     abstract val mappingOut: RegularFileProperty
@@ -89,6 +101,10 @@ abstract class HardenJvmImageTask : DefaultTask() {
             obfuscateRuntime = obfuscateRuntime.get(),
             shellTraps = shellTraps.get(),
             copyrightHolder = copyrightHolder.get(),
+            vmAuto = vmAuto.get(),
+            vmMethods = vmMethods.get().flatMap { it.split('\n') }.map { it.trim() }.filter { it.isNotEmpty() },
+            vmInclude = HardenSupport.normalizePatterns(vmInclude.get()),
+            vmMax = vmMax.get(),
         )
         val result = AppImageHardener.harden(imageDir, config, sourceImageDir = sourceDir)
         if (mappingOut.isPresent) {
@@ -102,7 +118,8 @@ abstract class HardenJvmImageTask : DefaultTask() {
         val changed = result.harden.jars.filter { it.rewritten }
         logger.lifecycle(
             "harden jvm-image: ok (${changed.size}/${result.harden.jars.size} jars, " +
-                "${result.harden.protectedClasses} classes, ${result.harden.encryptedStrings} strings) -> ${result.appDir.absolutePath}"
+                "${result.harden.protectedClasses} classes, ${result.harden.encryptedStrings} strings, " +
+                "${result.harden.virtualizedMethods} vm methods) -> ${result.appDir.absolutePath}"
         )
     }
 }

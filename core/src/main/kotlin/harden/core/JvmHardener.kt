@@ -55,6 +55,14 @@ data class JvmHardenConfig(
     val shellTraps: Boolean = true,
     /** Copyright holder written into the desktop ProprietaryNotice class. */
     val copyrightHolder: String = ShellTraps.DEFAULT_HOLDER,
+    /** T3-desktop: auto-select eligible tiny static methods (bounded by [vmMax], filtered by [vmInclude]). */
+    val vmAuto: Boolean = false,
+    /** T3-desktop explicit method selectors (`class#method`), same format as Android. */
+    val vmMethods: List<String> = emptyList(),
+    /** T3-desktop auto-selection class prefixes (empty = every protected class outside `harden.**`). */
+    val vmInclude: List<String> = emptyList(),
+    /** T3-desktop maximum number of virtualised methods (0 disables T3). */
+    val vmMax: Int = 15,
 )
 
 /** One input jar and where the hardened copy should be written. Must differ from [jar]. */
@@ -84,6 +92,10 @@ data class JvmHardenResult(
     val shellTrapBytes: Int = 0,
     val shellTrapWatermark: String = "",
     val runtimeObfuscatedClasses: Int = 0,
+    /** T3-desktop: number of methods rewritten to `Vm.invoke` stubs. */
+    val virtualizedMethods: Int = 0,
+    /** T3-desktop: number of `@vm/<id>` programs stored in the container (same as virtualized methods). */
+    val vmPrograms: Int = 0,
 )
 
 object JvmHardener {
@@ -110,6 +122,20 @@ object JvmHardener {
         val writer = ContainerWriter(master)
         val strings = StringTable()
         val stats = StringEncryptingVisitor.Stats()
+        val vmTable = VmProgramTable()
+        val vmSelectors = config.vmMethods.map { it.trim().replace('.', '/').trimStart('L').trimEnd(';') }
+            .filter { it.contains('#') }.toSet()
+        val vmVirtualizer = if ((config.vmAuto || vmSelectors.isNotEmpty()) && config.vmMax > 0) {
+            JvmVmVirtualizer(
+                table = vmTable,
+                explicit = vmSelectors,
+                auto = config.vmAuto,
+                includePrefixes = config.vmInclude,
+                maxMethods = config.vmMax.coerceIn(0, 64),
+            )
+        } else {
+            null
+        }
         val seenProtected = HashMap<String, String>()
         val origins = LinkedHashMap<String, String>()
         val outcomes = arrayOfNulls<JvmJarOutcome>(inputs.size)
@@ -212,6 +238,12 @@ object JvmHardener {
                                     }
                                     origins[dotName] = input.name
                                     var bytes = jar.getInputStream(entry).use { it.readBytes() }
+                                    // T3 runs before T2: virtualised bodies are replaced by a
+                                    // Vm.invoke stub, and the VM program's string pool lives in
+                                    // the encrypted @vm entry (no plaintext LDC left to rewrite).
+                                    if (vmVirtualizer != null) {
+                                        bytes = vmVirtualizer.transform(bytes)
+                                    }
                                     if (config.encryptStrings) {
                                         bytes = encryptStrings(bytes, strings, stats)
                                     }
@@ -246,6 +278,14 @@ object JvmHardener {
                             zip.closeEntry()
                         }
 
+                        vmTable.entries().forEachIndexed { i, bytes ->
+                            writer.put(
+                                ContainerFormat.VM_PREFIX + i,
+                                bytes,
+                                ContainerFormat.VM_INFO_PREFIX + i,
+                                ContainerFormat.VM_AAD_PREFIX + i,
+                            )
+                        }
                         if (strings.size > 0) {
                             writer.putStrings(strings.serialize())
                         }
@@ -302,6 +342,8 @@ object JvmHardener {
             shellTrapBytes = trapStats?.bytes ?: 0,
             shellTrapWatermark = trapStats?.watermark ?: "",
             runtimeObfuscatedClasses = remap.renamedClasses,
+            virtualizedMethods = vmTable.size,
+            vmPrograms = vmTable.size,
         )
     }
 

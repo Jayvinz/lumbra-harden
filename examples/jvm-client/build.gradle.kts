@@ -32,6 +32,10 @@ harden {
         excludes.set(listOf("com.example.demo.internal.keep.**"))
         encryptStrings.set(true)
         enforce.set(false)
+        // T3-desktop (opt-in, same switches as Android): eligible tiny static methods in
+        // Greeting (message / checksum) are compiled to LMBV programs stored as @vm/<n>.
+        vmAuto.set(true)
+        vmMax.set(15)
         mappingOut.set(layout.buildDirectory.file("harden/harden-mapping.txt"))
     }
 }

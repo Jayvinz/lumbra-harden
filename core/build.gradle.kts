@@ -38,6 +38,8 @@ kotlin {
 
 dependencies {
     implementation("org.ow2.asm:asm:9.7")
+    // T3-desktop: ClassNode/MethodNode tree API for the JVM bytecode mini-VM translator.
+    implementation("org.ow2.asm:asm-tree:9.7")
     // B1: ClassRemapper/Remapper to rename non-contract bootstrap runtime classes per build.
     implementation("org.ow2.asm:asm-commons:9.7")
     // Android T2: smali/baksmali round-trip to rewrite const-string instructions inside dex files.

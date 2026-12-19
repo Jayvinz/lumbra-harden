@@ -1,5 +1,6 @@
 package harden.gradle
 
+import harden.core.ContainerReader
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.Test
 import java.io.File
@@ -25,6 +26,11 @@ class HardenJvmTaskTest {
                 package com.example.demo.internal;
                 public final class Greeting {
                     public static String message() { return "hello from the vault"; }
+                    public static int calc(int n) {
+                        int s = 0;
+                        for (int i = 1; i <= n; i++) s += i;
+                        return s;
+                    }
                 }
                 """.trimIndent()
             )
@@ -48,6 +54,7 @@ class HardenJvmTaskTest {
             ext.jvm.inputJar.set(inJar)
             ext.jvm.outputJar.set(File(outDir, "demo-hardened.jar"))
             ext.jvm.includes.add("com.example.demo.**")
+            ext.jvm.vmAuto.set(true)
             ext.jvm.mappingOut.set(File(outDir, "harden-mapping.txt"))
 
             val task = project.tasks.getByName("hardenJvm") as HardenJvmTask
@@ -61,7 +68,14 @@ class HardenJvmTaskTest {
             assertTrue("harden/container.bin" in entries, "container entry expected, got $entries")
             assertTrue("harden/manifest.txt" in entries)
             assertTrue("harden/jvm/BootClassLoader.class" in entries)
+            assertTrue("harden/jvm/Vm.class" in entries)
             assertFalse("com/example/demo/internal/Greeting.class" in entries)
+
+            val container = ZipFile(outJar).use { zip ->
+                zip.getInputStream(zip.getEntry("harden/container.bin")).use { it.readBytes() }
+            }
+            val containerEntries = ContainerReader.parse(container).second.map { it.name }
+            assertTrue("@vm/0" in containerEntries, "T3 program entry expected, got $containerEntries")
 
             val mapping = File(outDir, "harden-mapping.txt").readText()
             assertTrue(mapping.contains("com.example.demo.internal.Greeting"), mapping)

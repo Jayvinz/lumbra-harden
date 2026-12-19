@@ -24,6 +24,7 @@ public final class Vm {
     static final int OP_RETURN_VOID = 4;
     static final int OP_RETURN = 5;
     static final int OP_RETURN_OBJECT = 6;
+    static final int OP_CONST_NULL = 7;
     static final int OP_ADD = 10;
     static final int OP_SUB = 11;
     static final int OP_MUL = 12;
@@ -191,6 +192,10 @@ public final class Vm {
                     break;
                 case OP_CONST_STR:
                     regs[a] = program.pool[b];
+                    pc++;
+                    break;
+                case OP_CONST_NULL:
+                    regs[a] = null;
                     pc++;
                     break;
                 case OP_MOVE:

@@ -14,7 +14,7 @@
                │        ├─ native/t4        (Rust  → harden_t4.*，随 runtime-jvm 资源)
                │        └─ native/android   (C     → libharden.so × 4 ABI，随 core 资源)
                └─────────────────────────────────────────────────────────────────────────────────────────────┘
- 运行期 ──►  桌面：BootClassLoader → Container → T4(native) → 解密类/字符串 → SelfCheck/Enforcer
+ 运行期 ──►  桌面：BootClassLoader → Container → T4(native) → 解密类/字符串/VM 程序 → SelfCheck/Enforcer
             Android：HardenAppComponentFactory → 路由 b2/b1/disk → StringVault/Vm → 应用类 → HardenChecks
  事件 ────►  本地 JSONL（harden-events.log） + 可选 POST /event → report-server (SQLite)
 ```
@@ -94,7 +94,8 @@
   （`SelfCheck`/`Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf` 及其嵌套类）
   按每构建 seed 改名为同包随机单字母 `harden.jvm.<a..z>`，方法/字段同步改名（`<init>/<clinit>/Object` 方法、
   `Runnable.run`、JNA 接口方法名保留），全部 runtime 类剥 `SourceFile`/行号/局部变量表；契约类
-  `BootClassLoader`、`KeyMaterial`、`T4`、`StringVault` 保留原名与原方法名。同包改名保证 package-private 访问不变。
+  `BootClassLoader`、`KeyMaterial`、`T4`、`StringVault`、`Vm`（含 `Vm$Program`）保留原名与原方法名。
+  同包改名保证 package-private 访问不变。
 - **A5-desktop（`ShellTraps.generateEntries(..., desktop=true)`，默认开，`--no-shell-traps` 关）**：host jar
   的 `harden.jvm` 下生成 26 个无人引用类：20 个诱饵（命名池优先复用被改名的旧 runtime 类名 `SelfCheck`/
   `Container`/`Enforcer`/`EventReporter`/`NativeProbe`/`JnaProbe`/`AesGcm`/`Hkdf`，加上 `KeyVault`/`LicenseCheck` 等，
@@ -103,6 +104,30 @@
   guard/reporter 保留 maps token 与 `.invalid` 上报 URL）、`harden/jvm/ProprietaryNotice`（真实版权/禁止逆向声明，
   holder 可配，默认 `Lumbra`）、以及噪声类（长条件链 + 两个大 tableswitch）；水印 `LUMBRA-WM-<16 hex>` 由 master
   派生并写进全部 26 个类与 `harden/manifest.txt`。与 Android 版同源但域串独立（`jvm-shell-traps/*`），布局按构建变化。
+
+### 2.6 T3 小 VM（桌面）
+
+与 Android T3 同一白名单与同一 `LMBV` 程序格式，可选（默认关，`--vm-auto` / `--vm-method` / `--vm-include` /
+`--vm-max` / `--no-vm`；插件为 `jvm { }` / `jvmImage { }` 的 `vmAuto` / `vmMethods` / `vmInclude` / `vmMax`）：
+
+- **翻译（`JvmVmVirtualizer`，ASM tree API）**：只接受 `static`（非 `abstract`/`native`/`synchronized`/`bridge`/`synthetic`）、
+  参数与返回为 int-like（`I/Z/B/S/C`）或 `java/lang/String`、无 try-catch、无自定义属性 的极小方法；指令白名单为
+  常量（int/String/`null`）、局部变量读写、`IINC`、`POP`、int 算术/位运算（`IADD/ISUB/IMUL/IAND/IOR/IXOR/ISHL/ISHR/
+  IUSHR/INEG`）、`IFEQ..IFLE`/`IF_ICMPxx`/`GOTO`、`RETURN/IRETURN/ARETURN`、`NOP`。字段、对象分配、invoke、数组、
+  `long/float/double`、switch、异常表一律拒绝并保留原方法。
+- **栈到寄存器映射**：JVM 局部变量槽直接映射 VM 寄存器（全为单槽、static 无 `this`），操作数栈第 i 槽映射到
+  `maxLocals + i` 的临时寄存器；翻译前在整个方法上做栈深度数据流模拟，深度不一致的合流、栈下溢、不可达指令、
+  越界局部变量、超限（局部变量 48 / 栈 16 / 寄存器 64 / 指令 200 / 常量池 256）一律拒绝（fail-closed）。
+- **程序与 stub**：程序编码为 `LMBV`（与 Android 相同：magic/version/regCount/pool/code×4 int），以容器条目
+  `@vm/<n>` 存储（info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）；原方法体替换为 stub：
+  把参数装箱为 `Object[]`（int-like → `Integer.valueOf`，String 直传）→ `INVOKESTATIC harden/jvm/Vm.invoke(I[Ljava/lang/Object;)Ljava/lang/Object;`
+  → 按返回类型拆箱（`Integer.intValue` / `CHECKCAST String` / `POP`）返回。stub 无分支，无需 StackMapTable。
+- **运行时（`harden.jvm.Vm`）**：`invoke(id, args)` 首次调用时经 `Container.open`（HKDF + AES-256-GCM 在 T4 native 内）
+  解密 `@vm/<id>` 并解析缓存，再解释执行寄存器字节码；`executeProgram` 供测试直接执行明文程序。
+  新增 `OP_CONST_NULL=7`（Android `harden.android.Vm` 同步支持），其余指令 1–50 与 Android 一致。
+- **顺序与契约**：T3 在 T2 之前执行，被虚拟化方法里的字符串常量进入 VM 程序的常量池（随 `@vm` 条目加密），不再
+  出现在类常量池里（也不会再进 T2 的 `@strings`）；`harden/jvm/Vm` 与 `harden/jvm/Vm$Program` 是契约类，B1 不改名，
+  且自动进入签名清单的 `runtime=` 哈希（runtime 条目 17 → 19）。
 
 ## 3. Android APK
 
@@ -216,11 +241,12 @@ D8 之前用 ASM `ClassRemapper` 重写 runtime jar：13 个非契约类（`AesG
 
 - 容器头：`magic "LMBHARD1" (8) | version 1 (1) | flags (1) | reserved (2) | salt (16) | count u32 BE`；
   每条目：`nameLen u16 | name UTF-8 | blobLen u32 | nonce (12) | ciphertext+GCM tag (16)`。
-- 密钥：`HKDF-SHA256(master(32), salt, info, 32)`，AAD = UTF-8；条目名：桌面为类内部名与 `@strings`；
+- 密钥：`HKDF-SHA256(master(32), salt, info, 32)`，AAD = UTF-8；条目名：桌面为类内部名、`@strings`、`@vm/<n>`；
   Android 为 `@dex/<n>`、`@strings`、`@vm/<n>`。各条目 info/AAD 常量见 `harden.core.ContainerFormat` 与 `T4`。
 - `@strings` 明文：`u16 count` + 每条 `u16 字节长 + UTF-8`。
-- `@vm/<n>` 明文：magic `LMBV` + version + `regCount` + 常量池（int/String）+ 指令流；指令集 1–50 由
-  `VmVirtualizer`（写入）与 `harden.android.Vm`（解释执行）共同定义。
+- `@vm/<n>` 明文：magic `LMBV` + version + `regCount` + 常量池（UTF-8 字符串，int 常量直接编码在指令里）+ 指令流
+  （每条 4 个 int：op/a/b/c）；指令集 1–50（含 `OP_CONST_NULL=7`）由 `VmVirtualizer` / `JvmVmVirtualizer`（写入）与
+  `harden.android.Vm` / `harden.jvm.Vm`（解释执行）共同定义。
 - 写入方：`harden.core.ContainerFormat`；读取方：`harden.jvm.Container`（桌面，解密经 `T4.decrypt`）与
   `harden.android.Container` + `T4`（Android，流式顺序读，不整包驻留）。
 

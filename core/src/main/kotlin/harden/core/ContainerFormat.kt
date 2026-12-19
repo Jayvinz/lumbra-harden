@@ -13,12 +13,15 @@ object ContainerFormat {
     const val VERSION = 1
     const val STRINGS_ENTRY = "@strings"
     const val DEX_ENTRY = "@dex"
+    const val VM_PREFIX = "@vm/"
     const val CLASS_INFO_PREFIX = "lumbra-harden/v1/c/"
     const val CLASS_AAD_PREFIX = "lumbra-harden/v1/a/"
     const val STRINGS_INFO = "lumbra-harden/v1/s"
     const val STRINGS_AAD = "lumbra-harden/v1/as"
     const val DEX_INFO = "lumbra-harden/v1/d"
     const val DEX_AAD = "lumbra-harden/v1/ad"
+    const val VM_INFO_PREFIX = "lumbra-harden/v1/v/"
+    const val VM_AAD_PREFIX = "lumbra-harden/v1/av/"
 }
 
 class ContainerWriter(private val master: ByteArray) {

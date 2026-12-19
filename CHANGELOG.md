@@ -1,5 +1,31 @@
 # 版本记录
 
+## 未发布 — 桌面 JVM T3 小 VM（2026-12-19）
+
+补齐桌面端与 Android 最大的能力差：JVM 字节码级小 VM 虚拟化。
+
+- **T3-desktop（可选，默认关，`--vm-auto` / `--vm-method` / `--vm-include` / `--vm-max` / `--no-vm`）**：
+  新增 `JvmVmVirtualizer`（ASM tree API），把白名单内的极小静态方法（int/String 参数与返回、常量、局部变量、
+  int 算术/位运算、简单分支与循环；拒绝字段/对象/invoke/异常/switch/long/float/double/数组）翻译为与 Android 相同的
+  `LMBV` 寄存器字节码，存容器加密条目 `@vm/<n>`（info `lumbra-harden/v1/v/<n>`、AAD `lumbra-harden/v1/av/<n>`）；
+  原方法替换为 `Vm.invoke(id, Object[])` stub（装箱参数 → 调用 → 拆箱返回）。翻译前对整个方法做栈深度数据流模拟，
+  合流不一致、栈下溢、不可达代码、越界局部变量与超限一律拒绝并保留原方法（fail-closed）。T3 在 T2 之前执行，
+  虚拟化方法里的字符串进入 VM 常量池，不再留在类常量池/`@strings`。
+- **运行时 `harden.jvm.Vm`**：按需经 `Container.open`（HKDF + AES-256-GCM 在 T4 native 内）解密并缓存程序，解释执行
+  `LMBV`；新增 `OP_CONST_NULL=7`（Android `harden.android.Vm` 同步支持），指令集 1–50 与 Android 共用。
+  `harden/jvm/Vm` 与 `harden/jvm/Vm$Program` 为契约类：B1-desktop 保留原名，签名清单 `runtime=` 哈希覆盖它们
+  （runtime 条目 17 → 19）。
+- **CLI / Gradle 插件**：`harden jvm` / `harden jvm-image` 与 `harden { jvm { } / jvmImage { } }` 新增 `--vm-auto`、
+  `--vm-method`、`--vm-include`、`--vm-max`、`--no-vm` 与对应 DSL 属性（`vmAuto`/`vmMethods`/`vmInclude`/`vmMax`）；
+  输出与 `harden-build.json` 增加 `virtualizedMethods` / `vmPrograms`。
+- **示例**：`examples/jvm-client` 打开 `vmAuto`，`Greeting.message()` 与 `Greeting.checksum(int)` 走 T3
+  （任务日志 `2 vm methods`，`run` 与 `runHardened` 输出一致）。
+- **测试**：新增 `JvmVmVirtualizerTest` 3 例（白名单翻译与复杂方法拒绝 + 与原始类逐值比对；显式/前缀/上限/关闭；
+  加固 jar 端到端 `@vm/` 条目与输出一致）；`:core:test` 53 → **56 例**，`:gradle-plugin:test` 4 例（`hardenJvm`
+  任务测试覆盖 `vmAuto` 与 `@vm/0`）。
+- **边界**：T3 只覆盖白名单内极小静态方法，其余方法仍是可读 JVM 字节码；默认关闭（与 Android 一致，需显式开启）；
+  每次调用有装箱与解释开销；只替换方法体，不做类改名或控制流混淆。
+
 ## 未发布 — 桌面 JVM 加固 v2（2026-12-19）
 
 对齐 Android 侧已有能力，补齐桌面 JVM 的静态对抗与反调试：
@@ -34,8 +60,8 @@
   增加 `runtimeObfuscatedClasses` / `shellTrapClasses` / `shellTrapWatermark`。
 - **测试**：新增 `JvmDesktopHardeningTest` 5 例；`:core:test` 48 → **53 例**、`:gradle-plugin:test` 4 例；
   `ShellTraps` Android 输出保持逐字节不变（domain 串仅桌面端加 `jvm-` 前缀）。
-- **边界（详见 `docs/security-boundaries.md` 第 19 条）**：桌面端仍无 T3 小 VM；完整性校验与导出隐藏属同进程自证，
-  可被同时改掉校验代码的分析者绕过；Linux/macOS 原生探测未实机验证；Windows 模块 token 扫描只验证干净路径。
+- **边界（详见 `docs/security-boundaries.md` 第 19 条）**：完整性校验与导出隐藏属同进程自证，可被同时改掉校验代码的
+  分析者绕过；Linux/macOS 原生探测未实机验证；Windows 模块 token 扫描只验证干净路径。（T3-desktop 已在后续未发布变更补齐。）
 
 ## 1.0.0（2026-12-19）— 初始独立版本
 

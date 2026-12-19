@@ -26,7 +26,9 @@ import java.util.Random
  *  - `harden/jvm/BootClassLoader`: named by `-Djava.system.class.loader`;
  *  - `harden/jvm/KeyMaterial`: per-build generated class referenced by the runtime;
  *  - `harden/jvm/T4` (+ `open`/`probe`): JNI class/methods bound by `JNI_OnLoad` in harden_t4;
- *  - `harden/jvm/StringVault` (+ `get`): called by T2-rewritten protected classes.
+ *  - `harden/jvm/StringVault` (+ `get`): called by T2-rewritten protected classes;
+ *  - `harden/jvm/Vm` (+ `invoke`/`executeProgram` and the nested `Program` holder): called by
+ *    T3-rewritten virtualised method stubs (`INVOKESTATIC harden/jvm/Vm.invoke`).
  *
  * The mapping is deterministic per build master (seed) and changes every build. Same-package
  * renames keep package-private access intact.
@@ -43,6 +45,8 @@ object JvmRuntimeRemap {
         "harden/jvm/KeyMaterial",
         "harden/jvm/T4",
         "harden/jvm/StringVault",
+        "harden/jvm/Vm",
+        "harden/jvm/Vm\$Program",
     )
 
     private val KEEP_METHOD_NAMES = setOf(
